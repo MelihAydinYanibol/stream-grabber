@@ -33,7 +33,7 @@ It works the way download managers like IDM do: a real browser opens the page, t
 ## Installation
 
 ```bash
-git clone https://github.com/<you>/stream-grabber.git
+git clone https://github.com/MelihAydinYanibol/stream-grabber.git
 cd stream-grabber
 pip install -r requirements.txt
 python -m playwright install chromium
@@ -197,4 +197,4 @@ hls_download.py   HLS downloader: retries, resume, AES-128, speed limit
 
 ## License
 
-No license file is included yet. Add one (for example MIT) before publishing if you want others to be able to reuse the code.
+MIT — see [LICENSE](LICENSE).

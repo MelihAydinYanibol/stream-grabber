@@ -1,0 +1,24 @@
+# Downloaded videos and unfinished downloads
+downloads/
+*.parts/
+*.ts
+*.mp4
+
+# Per-run progress and reports (written into the download folder)
+failed.txt
+report.json
+done.json
+
+# App working files
+.jobs/
+
+# Your own recordings and link scripts (contain the sites and links you use).
+# Delete these two lines if you want to commit them.
+steps/
+generators/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
