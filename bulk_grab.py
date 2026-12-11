@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""
+bulk_grab.py - record your clicks on one video page, then repeat them on a list
+of pages and download the real video from each.
+
+Needs stream_grab.py and hls_download.py in the same folder.
+Setup (once):  pip install playwright cryptography
+               python -m playwright install chromium
+
+1) RECORD (once) - a browser window opens; do what you normally do:
+     python bulk_grab.py record "https://first-page" steps.json
+   Click through the steps / ads until the real video plays, then close the
+   window or press Enter in the terminal. Your clicks are saved to steps.json.
+
+2) RUN on many links - put one link per line in links.txt. Alternatives for the
+   same video go on the same line, separated by |  - they're tried in order if the
+   one before fails:
+     https://site-a/ep1 | https://site-b/ep1 | https://site-c/ep1
+   then:
+     python bulk_grab.py run links.txt steps.json -o downloads --quality 720
+   Options:
+     --show            watch it work (recommended for the first run)
+     --chrome          use your installed Google Chrome
+     --match vidmoly   only consider streams whose URL contains this text
+     --min-length 90   ignore streams shorter than this many seconds (ads)
+     --step-wait 15    max seconds to wait for each button to appear
+     --speed 1.0       2.0 = wait half as long between clicks as you did
+
+     --retries 2       extra tries per link; each one reopens the page for a fresh link
+     --pages 2         pages opened at the same time to find the video streams
+     --parallel 2      videos downloading at the same time
+     --threads 8       connections per video
+     --limit 50        total speed limit in Mbps for the whole run (0 = no limit)
+     --redownload      also download links that were already downloaded before
+
+Links already downloaded (listed in downloads/done.json) are skipped, so you can
+safely run the same list again. Failed links go to downloads/failed.txt with the
+reason; that file can be used as the links file for another run.
+steps.json is plain text; you can edit delays or delete wrong clicks in it.
+"""
+import argparse
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+from urllib.parse import urlparse
+
+from playwright.sync_api import sync_playwright
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import stream_grab as sg  # noqa: E402
+import hls_download as hd  # noqa: E402
+
+# Injected into every page and iframe while recording: reports each click.
+RECORDER_JS = r"""
+(() => {
+  if (window.__recInstalled) return; window.__recInstalled = true;
+  function sel(el) {
+    if (!(el instanceof Element)) return null;
+    const parts = [];
+    while (el && el.nodeType === 1 && parts.length < 5) {
+      let s = el.tagName.toLowerCase();
+      if (el.id && !/\d{3,}|[0-9a-f]{8,}/i.test(el.id)) { parts.unshift(s + '#' + CSS.escape(el.id)); break; }
+      const cls = [...el.classList].filter(c => !/\d{3,}|active|hover|focus|show|open|hidden/i.test(c)).slice(0, 3);
+      if (cls.length) s += '.' + cls.map(c => CSS.escape(c)).join('.');
+      const p = el.parentElement;
+      if (p) {
+        const same = [...p.children].filter(c => c.tagName === el.tagName);
+        if (same.length > 1) s += ':nth-of-type(' + (same.indexOf(el) + 1) + ')';
+      }
+      parts.unshift(s);
+      if (el.tagName === 'BODY') break;
+      el = p;
+    }
+    return parts.join(' > ');
+  }
+  document.addEventListener('click', e => {
+    if (!e.isTrusted) return;
+    const t = e.target.closest('button,a,[role=button],[onclick],input,li,span,div') || e.target;
+    const r = t.getBoundingClientRect();
+    try {
+      window.__recClick({
+        selector: sel(t),
+        text: (t.innerText || t.value || t.getAttribute('aria-label') || '').trim().slice(0, 60),
+        tag: t.tagName.toLowerCase(),
+        x: e.clientX, y: e.clientY,
+        rx: r.width ? (e.clientX - r.left) / r.width : 0.5,
+        ry: r.height ? (e.clientY - r.top) / r.height : 0.5,
+        vw: window.innerWidth, vh: window.innerHeight
+      });
+    } catch (err) {}
+  }, true);
+})();
+"""
+
+
+def frame_key(url):
+    """host + path, without query/hash or ids that change per video."""
+    u = urlparse(url)
+    path = re.sub(r"/[A-Za-z0-9_-]{6,}(?=/|$|\.)", "/*", u.path)
+    return {"host": u.netloc, "path": path, "is_top": False}
+
+
+# ---------------------------------------------------------------- record
+def record(url, out_path, chrome=False, driver=None):
+    steps, last = [], [time.time()]
+    stop = threading.Event()
+
+    with sync_playwright() as p:
+        launch = {"headless": driver is not None}
+        if chrome:
+            launch["channel"] = "chrome"
+        browser = sg.launch_browser(p, launch)
+        ctx = browser.new_context(viewport={"width": 1280, "height": 720})
+        pages = []
+        ctx.on("page", lambda pg: pages.append(pg))
+
+        def on_click(source, info):
+            now = time.time()
+            fr = source["frame"]
+            pg = source["page"]
+            info["delay"] = round(now - last[0], 1)
+            last[0] = now
+            info["page_index"] = pages.index(pg) if pg in pages else 0
+            info["frame"] = frame_key(fr.url)
+            info["frame"]["is_top"] = fr == pg.main_frame
+            steps.append(info)
+            where = "page" if info["frame"]["is_top"] else "frame " + info["frame"]["host"]
+            label = info["text"] or info["selector"]
+            print(f"  step {len(steps)}: click '{label[:40]}' in {where} (after {info['delay']}s)")
+
+        ctx.expose_binding("__recClick", on_click)
+        ctx.add_init_script(RECORDER_JS)
+        page = ctx.new_page()
+        print("Opening", url)
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        last[0] = time.time()
+
+        if driver:  # automated test hook
+            driver(page)
+        else:
+            print("\n>> Do your clicks until the REAL video plays, then close the window or press Enter.\n")
+
+            def wait_enter():
+                try:
+                    input()
+                except EOFError:
+                    return
+                stop.set()
+            threading.Thread(target=wait_enter, daemon=True).start()
+            while not stop.is_set():
+                try:
+                    if not any(not pg.is_closed() for pg in ctx.pages):
+                        break
+                    next(pg for pg in ctx.pages if not pg.is_closed()).wait_for_timeout(500)
+                except Exception:
+                    break
+        try:
+            browser.close()
+        except Exception:
+            pass
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump({"recorded_on": url, "steps": steps}, f, indent=2, ensure_ascii=False)
+    print(f"\nSaved {len(steps)} steps to {out_path}")
+
+
+# ---------------------------------------------------------------- replay
+def find_frames(page, step):
+    """Frames that match where the click was recorded, best first."""
+    fk = step["frame"]
+    if fk["is_top"]:
+        return [page.main_frame]
+    exact, host_only = [], []
+    for fr in page.frames:
+        k = frame_key(fr.url)
+        if k["host"] == fk["host"]:
+            (exact if k["path"] == fk["path"] else host_only).append(fr)
+    return exact + host_only
+
+
+def click_step(ctx, main_page, step, wait_s):
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        live = [pg for pg in ctx.pages if not pg.is_closed()]
+        idx = step.get("page_index", 0)
+        candidates = ([live[idx]] if idx < len(live) else []) + [pg for pg in live if pg is not main_page]
+        if main_page not in candidates:
+            candidates.append(main_page)
+        for pg in candidates:
+            for fr in find_frames(pg, step):
+                # 1) the recorded CSS selector
+                try:
+                    loc = fr.locator(step["selector"]).first
+                    if loc.count() and loc.is_visible():
+                        loc.click(timeout=2000, position=_pos(loc, step))
+                        return "selector"
+                except Exception:
+                    pass
+                # 2) same tag with the same visible text
+                if step.get("text") and len(step["text"]) < 40:
+                    try:
+                        loc = fr.locator(f"{step['tag']}:visible", has_text=step["text"]).first
+                        if loc.count():
+                            loc.click(timeout=2000)
+                            return "text"
+                    except Exception:
+                        pass
+        main_page.wait_for_timeout(500)
+    # 3) last resort: click the same screen position inside the same frame
+    try:
+        for fr in find_frames(main_page, step):
+            off_x = off_y = 0
+            if fr != main_page.main_frame:
+                box = fr.frame_element().bounding_box()
+                if not box:
+                    continue
+                off_x, off_y = box["x"], box["y"]
+            main_page.mouse.click(off_x + step["x"], off_y + step["y"])
+            return "position"
+    except Exception:
+        pass
+    return None
+
+
+def _pos(loc, step):
+    try:
+        box = loc.bounding_box()
+        if box and box["width"] > 2 and box["height"] > 2:
+            return {"x": box["width"] * min(max(step.get("rx", .5), .05), .95),
+                    "y": box["height"] * min(max(step.get("ry", .5), .05), .95)}
+    except Exception:
+        pass
+    return None
+
+
+def run_one(p, url, steps, a, say=print):
+    """Open the page, repeat the recorded clicks, collect every stream requested."""
+    found = {}
+    launch = {"headless": not a.show}
+    if a.chrome:
+        launch["channel"] = "chrome"
+    try:
+        browser = sg.launch_browser(p, launch)
+    except SystemExit:
+        raise Fatal("the browser could not start (see the error above)")
+    ctx = browser.new_context(viewport={"width": 1280, "height": 720})
+    page = ctx.new_page()
+    notes = []
+
+    def on_request(req):
+        u = req.url
+        if ".m3u8" in u.split("?")[0] and u not in found:
+            try:
+                h = req.all_headers()
+            except Exception:
+                h = req.headers
+            found[u] = {"headers": h, "frame": req.frame.url if req.frame else "", "t": time.time()}
+            say(f"stream seen: {u[:90]}")
+    ctx.on("request", on_request)
+
+    title, cookies = "", []
+    try:
+        for attempt in range(3):
+            try:
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                if resp is not None and resp.status >= 400:
+                    notes.append(f"page returned HTTP {resp.status}")
+                    if resp.status in (404, 410):
+                        raise PageGone(f"page not found (HTTP {resp.status})")
+                break
+            except PageGone:
+                raise
+            except Exception as e:
+                if attempt == 2:
+                    raise RuntimeError("page did not load: " + str(e).splitlines()[0][:120])
+                say(f"page load problem, retrying ({str(e).splitlines()[0][:80]})")
+                page.wait_for_timeout(3000)
+        try:
+            title = page.title()
+        except Exception:
+            pass
+        missing = 0
+        for i, st in enumerate(steps, 1):
+            page.wait_for_timeout(int(min(st.get("delay", 1), 60) / a.speed * 1000))
+            try:
+                how = click_step(ctx, page, st, a.step_wait)
+            except Exception as e:
+                how = None
+                say(f"(click error: {str(e).splitlines()[0][:80]})")
+            label = (st.get("text") or st["selector"])[:35]
+            say(f"step {i}/{len(steps)} '{label}': {how or 'NOT FOUND - skipped'}")
+            missing += how is None
+        if missing:
+            notes.append(f"{missing} of {len(steps)} clicks not found")
+        start = time.time()
+        while time.time() - start < a.timeout:
+            try:
+                sg.poke(page)
+                page.wait_for_timeout(1500)
+            except Exception:
+                break
+            if found and time.time() - max(v["t"] for v in found.values()) > a.settle:
+                break
+        try:
+            cookies = ctx.cookies()
+        except Exception:
+            pass
+    finally:
+        try:
+            browser.close()
+        except Exception:
+            pass
+    return found, cookies, title, notes
+
+
+def choose(found, cookies, a):
+    if a.match:
+        found = {u: v for u, v in found.items() if a.match.lower() in u.lower()}
+    cands = []
+    for u, info in found.items():
+        m = sg.measure(u, info, cookies)
+        if m:
+            cands.append({"url": u, "dur": m[0], "height": m[1], "headers": m[2]})
+    real = [c for c in cands if c["dur"] >= a.min_length]
+    if not real:
+        return None, len(found), len(cands)
+    real.sort(key=lambda c: (c["dur"], c["height"]), reverse=True)
+    top = real[0]["dur"]
+    best = max((c for c in real if abs(c["dur"] - top) < 2), key=lambda c: c["height"])
+    return best, len(found), len(cands)
+
+
+def safe_name(s, fallback):
+    s = re.sub(r"[^\w\s.-]", "", s, flags=re.UNICODE).strip(" .")
+    s = re.sub(r"\s+", " ", s)[:80]
+    return s or fallback
+
+
+class Fatal(Exception):
+    pass
+
+
+class PageGone(Exception):
+    pass
+
+
+def parse_line(line):
+    """'main | alt1 | alt2  # comment' -> ['main', 'alt1', 'alt2'] (only http links kept)."""
+    line = line.split(" #")[0].strip()
+    out = []
+    for part in line.split("|"):
+        part = part.strip()
+        if part.startswith(("http://", "https://")) and part not in out:
+            out.append(part)
+    return out
+
+
+def read_links(path):
+    """List of source lists; the first link of each line identifies it."""
+    rows, seen = [], set()
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            srcs = parse_line(line)
+            if srcs and srcs[0] not in seen:
+                seen.add(srcs[0])
+                rows.append(srcs)
+    return rows
+
+
+class Link:
+    def __init__(self, n, sources):
+        self.n = n
+        self.key = sources[0]             # identity: used for done.json / skipping
+        self.sources = list(sources)      # main link first, then alternatives (dead ones removed)
+        self.original = list(sources)
+        self.src = 0                      # which source is being tried
+        self.reasons = {}                 # source -> last error
+        self.attempt = 0                  # finished rounds over all sources
+        self.base_name = None
+        self.cand = None
+        self.done = 0
+        self.total = 0
+
+    @property
+    def url(self):
+        return self.sources[self.src]
+
+    @property
+    def line(self):
+        return " | ".join(self.original)
+
+    def src_label(self):
+        i = self.original.index(self.url)
+        return "main link" if i == 0 else f"alternative {i}"
+
+
+def load_site_steps(folder):
+    """All recorded steps in a folder, keyed by the site they were recorded on."""
+    by_host = {}
+    if not folder or not os.path.isdir(folder):
+        return by_host
+    for f in sorted(os.listdir(folder)):
+        if f.endswith(".json"):
+            try:
+                with open(os.path.join(folder, f), encoding="utf-8") as fh:
+                    d = json.load(fh)
+                host = urlparse(d.get("recorded_on", "")).netloc.lower()
+                if host and d.get("steps") is not None:
+                    by_host.setdefault(host, (f[:-5], d["steps"]))
+            except Exception:
+                pass
+    return by_host
+
+
+def pick_steps(url, main, by_host):
+    """Steps recorded on this link's site if there are any, else the chosen ones."""
+    host = urlparse(url).netloc.lower()
+    bare = host[4:] if host.startswith("www.") else host
+    for h, val in by_host.items():
+        hb = h[4:] if h.startswith("www.") else h
+        if hb == bare or bare.endswith("." + hb) or hb.endswith("." + bare):
+            return val
+    return main
+
+
+def run(a):
+    emit, event = hd.emit, hd.event
+    try:
+        with open(a.steps, encoding="utf-8") as f:
+            main_steps = (os.path.basename(a.steps)[:-5], json.load(f)["steps"])
+    except Exception as e:
+        sg.fail(f"can't read the steps file {a.steps}: {e}", 1)
+    site_steps = load_site_steps(a.steps_dir) if a.steps_dir else {}
+    try:
+        urls = read_links(a.links)
+    except OSError as e:
+        sg.fail(f"can't read the links file: {e}", 1)
+    if not urls:
+        sg.fail("no links found (each line must start with http)", 1)
+    try:
+        os.makedirs(a.out_dir, exist_ok=True)
+    except OSError as e:
+        sg.fail(f"can't create the download folder: {e}", 5)
+
+    N = len(urls)
+    pages_at_once = max(1, a.pages)
+    videos_at_once = max(1, a.parallel)
+    bw = hd.Bandwidth(hd.Bandwidth.mbps_to_bytes(a.limit))
+    stop = threading.Event()          # set on fatal error / cancel
+    lock = threading.Lock()
+    capture_q, download_q = queue.Queue(), queue.Queue()
+    # Links that are being opened, waiting, or downloading. Capped so captured links
+    # don't sit in the queue long enough to expire.
+    inflight = threading.Semaphore(videos_at_once + pages_at_once)
+    active = {}                       # n -> Link currently downloading
+    counts = {"ok": 0, "skipped": 0, "failed": 0}
+    finished = [0]
+    report, fatal = [], []
+
+    done_path = os.path.join(a.out_dir, "done.json")
+    try:
+        with open(done_path, encoding="utf-8") as f:
+            done_map = json.load(f)
+    except Exception:
+        done_map = {}
+
+    def say(link, msg):
+        emit(f"[{link.n}/{N}] {msg}")
+
+    def status(link, st, detail=""):
+        event(ev="link", n=link.n, url=link.key, line=link.line, src=link.original.index(link.url) + 1,
+              nsrc=len(link.original), cur=link.url, status=st, detail=detail)
+
+    def save():
+        try:
+            with open(done_path, "w", encoding="utf-8") as f:
+                json.dump(done_map, f, indent=1, ensure_ascii=False)
+            with open(os.path.join(a.out_dir, "report.json"), "w", encoding="utf-8") as f:
+                json.dump(sorted(report, key=lambda r: r["n"]), f, indent=1, ensure_ascii=False)
+            failed = sorted((r for r in report if r["status"] == "failed"), key=lambda r: r["n"])
+            fp = os.path.join(a.out_dir, "failed.txt")
+            if failed:
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.write("".join(f"{r['line']}  # {r['detail']}\n" for r in failed))
+            elif os.path.exists(fp):
+                os.remove(fp)
+        except OSError as e:
+            emit(f"(couldn't save progress files: {e})")
+
+    def finish(link, st, detail):
+        with lock:
+            counts[st] += 1
+            finished[0] += 1
+            report.append({"n": link.n, "url": link.key, "line": link.line, "status": st,
+                           "detail": detail, "source": link.url})
+            if st == "ok":
+                done_map[link.key] = detail
+            save()
+        shown = os.path.basename(detail) if st in ("ok", "skipped") else detail
+        say(link, f"RESULT {st}: " + (f"already downloaded ({shown})" if st == "skipped" else shown))
+        status(link, st, shown)
+
+    def give_up(link, reason):
+        if len(link.reasons) > 1:
+            reason = f"all {len(link.reasons)} sources failed - " + "; ".join(
+                f"{'main' if u == link.key else 'alt ' + str(link.original.index(u))}: {r}"
+                for u, r in link.reasons.items())
+        finish(link, "failed", reason)
+
+    def failed_try(link, reason, retryable=True):
+        """Move on to the next alternative; after all sources were tried, start another
+        round (fresh page visits) after a pause, or give up.
+        retryable=False: this source is dead (page gone, DRM) - drop it."""
+        link.reasons[link.url] = reason
+        if stop.is_set():
+            return finish(link, "failed", reason)
+        if not retryable:
+            if len(link.sources) == 1:
+                return give_up(link, reason)
+            dead = link.sources.pop(link.src)
+            say(link, f"dropping {dead[:70]} ({reason})")
+            if link.src >= len(link.sources):
+                link.src = 0
+                link.attempt += 1
+            nxt_wait = 0
+        elif len(link.sources) > 1 and link.src + 1 < len(link.sources):
+            link.src += 1                      # try the next alternative right away
+            nxt_wait = 2
+        else:
+            link.src = 0                       # every source tried: new round
+            link.attempt += 1
+            nxt_wait = min(10 * link.attempt, 60)
+        if link.attempt > a.retries:
+            return give_up(link, reason)
+        where = link.src_label()
+        say(link, f"RETRY: {reason} -> trying {where} ({link.url[:70]})"
+            + (f" in {nxt_wait}s" if nxt_wait else ""))
+        status(link, "retrying", f"{reason} - next: {where}")
+        t = threading.Timer(nxt_wait, capture_q.put, [link])
+        t.daemon = True
+        t.start()
+
+    def all_done():
+        with lock:
+            return finished[0] >= N
+
+    def capture_worker():
+        try:
+            with sync_playwright() as p:
+                while not stop.is_set() and not all_done():
+                    try:
+                        link = capture_q.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    while not inflight.acquire(timeout=0.5):
+                        if stop.is_set():
+                            return
+                    handed_over = False
+                    try:
+                        sname, steps = pick_steps(link.url, main_steps, site_steps)
+                        extra = f", {link.src_label()}" if len(link.sources) > 1 else ""
+                        status(link, "opening", f"finding the video (round {link.attempt + 1}{extra})")
+                        say(link, f"opening {link.url}" + (f"  [steps: {sname}]" if site_steps else ""))
+                        try:
+                            found, cookies, title, notes = run_one(p, link.url, steps, a,
+                                                                   lambda m: say(link, m))
+                        except PageGone as e:
+                            failed_try(link, str(e), retryable=False)
+                            continue
+                        except Fatal:
+                            raise
+                        except Exception as e:
+                            failed_try(link, str(e).splitlines()[0][:160] or e.__class__.__name__)
+                            continue
+                        c, seen, readable = choose(found, cookies, a)
+                        if not c:
+                            if not seen:
+                                reason = "no video stream appeared" + (f" ({'; '.join(notes)})" if notes else "")
+                            elif not readable:
+                                reason = f"{seen} streams seen but none could be read (blocked or expired)"
+                            else:
+                                reason = f"only short streams (ads?) found; none over {a.min_length:.0f}s"
+                            failed_try(link, reason)
+                            continue
+                        if link.base_name is None:  # same name on retries -> downloads resume
+                            link.base_name = f"{link.n:03d} - {safe_name(title, f'video_{link.n:03d}')}"
+                        link.cand = c
+                        say(link, f"found {sg.fmt(c['dur'])} video, waiting for a download slot")
+                        status(link, "waiting", f"{sg.fmt(c['dur'])} video found")
+                        download_q.put(link)
+                        handed_over = True
+                    finally:
+                        if not handed_over:
+                            inflight.release()
+        except Fatal as e:
+            fatal.append(str(e))
+            stop.set()
+        except Exception as e:
+            fatal.append("browser worker crashed: " + str(e).splitlines()[0][:150])
+            stop.set()
+
+    def download_worker():
+        while not stop.is_set() and not all_done():
+            try:
+                link = download_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                c = link.cand
+                out = os.path.join(a.out_dir, link.base_name + ".mp4")
+                h = c["headers"]
+                headers = hd.make_headers(h.get("referer"), h.get("cookie"), h.get("user-agent"))
+                status(link, "downloading", os.path.basename(out))
+                say(link, f"downloading -> {os.path.basename(out)}")
+                with lock:
+                    active[link.n] = link
+                link.done, link.total = 0, 0
+
+                def prog(d, t, link=link):
+                    link.done, link.total = d, t
+                try:
+                    saved = hd.download(c["url"], out, headers, a.quality, a.threads, retries=6, bw=bw,
+                                        log=lambda m, link=link: say(link, m), progress=prog, cancel=stop)
+                    finish(link, "ok", saved)
+                except hd.Cancelled:
+                    pass
+                except hd.UnsupportedError as e:      # DRM on this source: try the others
+                    failed_try(link, str(e), retryable=False)
+                except hd.OutputError as e:
+                    fatal.append(str(e))
+                    finish(link, "failed", str(e))
+                    stop.set()
+                except hd.DLError as e:          # expired link / missing pieces -> fresh page
+                    failed_try(link, str(e))
+                except Exception as e:
+                    failed_try(link, f"{e.__class__.__name__}: {e}")
+            finally:
+                with lock:
+                    active.pop(link.n, None)
+                inflight.release()
+
+    # queue everything, skipping what's already downloaded
+    links = [Link(n, srcs) for n, srcs in enumerate(urls, 1)]
+    alts = sum(1 for l in links if len(l.sources) > 1)
+    event(ev="start", total=N, pages=pages_at_once, parallel=videos_at_once,
+          threads=a.threads, limit=round(bw.limit))
+    emit(f"{N} links | pages at once: {pages_at_once} | videos at once: {videos_at_once} | "
+         f"connections per video: {a.threads} | speed limit: "
+         + (f"{a.limit:g} Mbps" if a.limit else "none")
+         + (f" | {alts} with alternatives" if alts else "")
+         + (f" | steps picked per site from {len(site_steps)} recordings" if site_steps else ""))
+    for link in links:
+        prev = done_map.get(link.key)
+        if prev and os.path.exists(prev) and not a.redownload:
+            finish(link, "skipped", prev)
+        else:
+            status(link, "queued")
+            capture_q.put(link)
+
+    workers = [threading.Thread(target=capture_worker, daemon=True) for _ in range(pages_at_once)]
+    workers += [threading.Thread(target=download_worker, daemon=True) for _ in range(videos_at_once)]
+    for w in workers:
+        w.start()
+
+    cancelled = False
+    try:
+        while not all_done() and not stop.is_set():
+            time.sleep(1)
+            if a.control:
+                c = hd.read_control(a.control)
+                if c and "limit_mbps" in c and abs(hd.Bandwidth.mbps_to_bytes(c["limit_mbps"]) - bw.limit) > 1:
+                    bw.set_limit_mbps(c["limit_mbps"])
+                    emit("Speed limit changed to " + (f"{c['limit_mbps']:g} Mbps" if c["limit_mbps"] else "no limit"))
+            event(ev="rate", bps=round(bw.rate()), total=bw.total, limit=round(bw.limit))
+            with lock:
+                for link in active.values():
+                    if link.total:
+                        event(ev="prog", n=link.n, done=link.done, total=link.total)
+            if not any(w.is_alive() for w in workers):
+                break
+    except KeyboardInterrupt:
+        cancelled = True
+        stop.set()
+    stop.set()
+    for w in workers:
+        w.join(timeout=15)
+    event(ev="rate", bps=0, total=bw.total, limit=round(bw.limit))
+    save()
+
+    left = N - finished[0]
+    emit(f"\nFinished: {counts['ok']} downloaded, {counts['skipped']} skipped, {counts['failed']} failed"
+         + (f", {left} not done" if left else "")
+         + (f" (see {os.path.join(a.out_dir, 'failed.txt')})" if counts["failed"] else ""))
+    emit(f"Data downloaded: {bw.total / 1e6:.1f} MB")
+    if cancelled or fatal:
+        emit("ERROR: stopped early: " + ("cancelled" if cancelled else fatal[0]))
+        sys.exit(130 if cancelled else 1)
+    sys.exit(1 if counts["failed"] and not counts["ok"] and not counts["skipped"] else 0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Record clicks once, replay them on many pages.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("record")
+    r.add_argument("url")
+    r.add_argument("steps")
+    r.add_argument("--chrome", action="store_true")
+    u = sub.add_parser("run")
+    u.add_argument("links")
+    u.add_argument("steps")
+    u.add_argument("-o", "--out-dir", default="downloads")
+    u.add_argument("--quality", default="best")
+    u.add_argument("--show", action="store_true")
+    u.add_argument("--chrome", action="store_true")
+    u.add_argument("--match")
+    u.add_argument("--min-length", type=float, default=90)
+    u.add_argument("--step-wait", type=float, default=15)
+    u.add_argument("--speed", type=float, default=1.0)
+    u.add_argument("--timeout", type=int, default=90, help="max seconds to wait for the video after the clicks")
+    u.add_argument("--settle", type=int, default=20)
+    u.add_argument("--retries", type=int, default=2, help="extra tries per link (fresh page each time)")
+    u.add_argument("--steps-dir", help="folder of recorded steps; each link uses the one recorded "
+                   "on its own site (for alternatives on other sites), else the main steps file")
+    u.add_argument("--pages", type=int, default=2, help="pages opened at the same time (finding streams)")
+    u.add_argument("--parallel", type=int, default=2, help="videos downloading at the same time")
+    u.add_argument("--threads", type=int, default=8, help="connections per video")
+    u.add_argument("--limit", type=float, default=0, help="total speed limit in Mbps (0 = none)")
+    u.add_argument("--control", help="JSON file with {\"limit_mbps\": X}, re-read every second")
+    u.add_argument("--redownload", action="store_true", help="download again even if already done")
+    a = ap.parse_args()
+    if a.cmd == "record":
+        record(a.url, a.steps, a.chrome)
+    else:
+        run(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nERROR: cancelled")
+        sys.exit(130)

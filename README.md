@@ -1,0 +1,200 @@
+# Stream Grabber
+
+A small local tool for saving HLS (`.m3u8`) video streams from web pages — one at a time or in bulk — with a browser-based interface.
+
+It works the way download managers like IDM do: a real browser opens the page, the tool watches the network traffic for the video playlist the player requests, and then downloads the pieces with the same headers the browser used and joins them into one file.
+
+> **Use it responsibly.** Only download videos you have the right to save — your own uploads, content that is free to share, or content whose owner allows downloading. Downloading copyrighted material without permission is illegal in most countries, whatever tool is used. This project does not break DRM and will refuse DRM-protected streams.
+
+---
+
+## Features
+
+- **One video** — open a page, click through any steps and ads yourself, and the real video is found and saved automatically (ads are recognised by being short).
+- **Record & replay** — record your clicks once on one page, then repeat them automatically on a whole list of pages.
+- **Bulk downloads** with:
+  - parallel page opening and parallel downloads, both configurable
+  - several connections per video
+  - a total speed limit that can be changed while it runs
+  - **alternative links** for each video (`main | alt1 | alt2`) tried in order
+  - automatic retries; expired links are refreshed by reopening the page, and downloads resume from the pieces already saved
+  - skipping of videos already downloaded, so a list can be re-run safely
+- **Links tab** — write a short Python script that prints links (numbered episodes, pages scraped from a listing, …) and send the result straight to Bulk. Templates included.
+- **Live speed meter** (e.g. `↓ 81.2 Mbps`) with a graph, per-job speed and data used, and per-link status/progress.
+- Clear error messages with hints, `failed.txt` / `report.json` after each bulk run, and a one-click **Retry failed**.
+- Everything also works from the command line.
+
+## Requirements
+
+- Python **3.9+**
+- [Playwright](https://playwright.dev/python/) (drives the browser) and `cryptography` (for AES-128 encrypted streams)
+- Optional: [ffmpeg](https://ffmpeg.org/) on your PATH to get `.mp4` files. Without it you get `.ts` files, which play fine in VLC and most players.
+
+## Installation
+
+```bash
+git clone https://github.com/<you>/stream-grabber.git
+cd stream-grabber
+pip install -r requirements.txt
+python -m playwright install chromium
+```
+
+If you'd rather use the Google Chrome you already have installed, skip the last line and tick **"Use my installed Google Chrome"** under *Settings* in the app (or pass `--chrome` on the command line).
+
+## Quick start
+
+```bash
+python app.py
+```
+
+This opens **http://127.0.0.1:8777** in your browser (Windows: double-click `start.bat`; macOS/Linux: `./start.sh`). The app only listens on your own computer. The top bar shows whether everything needed is installed, with install buttons if something is missing.
+
+### One video
+1. Paste the page link, pick a quality, keep **Show browser window** ticked, click **Grab video**.
+2. In the browser window that opens, click through the steps and ads until the real video plays.
+3. Click **Video is playing** in the app. The longest stream that was seen is downloaded.
+
+### Record steps (once per site)
+1. In **Record**, paste an example page link and give the recording a name (e.g. the site's name).
+2. Do your clicks in the browser window until the real video plays, then click **Finish recording**.
+3. Check or edit the recording in **Steps** — change waits, or delete a click you made by accident (an ad, for example).
+
+### Bulk
+1. Paste links into **Bulk**, one per line, or generate them in **Links**.
+2. Choose the recorded steps, quality, and how much to run at once.
+3. Click **Download all** and follow each link's status in the job panel.
+
+## Link list format
+
+```text
+https://site-a.example/show/ep-1
+https://site-a.example/show/ep-2 | https://site-b.example/watch/ep-2
+https://site-a.example/show/ep-3 | https://site-b.example/watch/ep-3 | https://site-c.example/3   # a comment
+```
+
+- One video per line. Anything after ` #` is a comment.
+- **Alternatives** go on the same line separated by `|`. If one source fails, the next is tried. Once all have been tried, that counts as one round; *Extra tries per link* sets how many more rounds a line gets.
+- A source whose page is gone (404) or which is DRM-protected is dropped, and the others are still tried.
+- The **first link identifies the line**: it decides the file name and whether the video was already downloaded.
+- With *"Use the steps recorded on each link's own site"* (on by default), each link uses the recording made on its own site — so record each site you use for alternatives once. Otherwise, the steps chosen in the dropdown are used.
+
+## Links tab (link generator)
+
+Write Python that **prints one link per line**. Every printed line that starts with `http` becomes a link (a line like `a | b | c` becomes one link with alternatives). Anything else you print is shown as a message. `Ctrl+Enter` runs the script.
+
+```python
+seasons = {1: 8, 2: 10}          # season: number of episodes
+for season, count in seasons.items():
+    for ep in range(1, count + 1):
+        print(f"https://example.com/show/season-{season}/episode-{ep}")
+```
+
+Templates: numbered episodes, seasons and episodes, collect links from a page, several pages of a list, alternative sites, read from a text file. Scripts can be saved by name (they're stored in `generators/`), and each run has a time limit.
+
+The page-scraping templates read a page's HTML directly. Sites that build their episode lists with JavaScript won't show their links that way.
+
+> The scripts run as normal Python on your computer, with your permissions — only run code you understand.
+
+## Bulk settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| Pages opened at once | 2 | Browsers finding video streams in parallel. Each uses about 300 MB of RAM. |
+| Videos downloading at once | 2 | Parallel downloads. |
+| Connections per video | 8 | Pieces of one video fetched in parallel. |
+| Speed limit (Mbps) | 0 (none) | Total for the whole job. It can be changed while the job runs. |
+| Extra tries per link | 2 | Extra rounds over a line's sources; each one reopens the page for a fresh link. |
+| Ignore shorter than (s) | 90 | Streams shorter than this are treated as ads. |
+| Wait for each button (s) | 15 | How long a replayed click waits for its button to appear. |
+| Speed | 1 | 2 = wait half as long between clicks as when you recorded. |
+
+Pages are only opened a little ahead of the downloads, so links that were found don't expire while waiting in the queue. Each page waits about 20 seconds after the last stream it sees (in case the real video comes after an ad), so the first downloads start a little after a job begins.
+
+## Files the app creates
+
+```text
+downloads/          your videos (change the folder under Settings)
+  done.json         which links are finished (used for skipping)
+  report.json       result of the last bulk run, per link
+  failed.txt        failed lines with reasons; usable as a links list
+  *.parts/          pieces of unfinished downloads (removed when a video completes)
+steps/              your recorded click steps (one .json per recording)
+generators/         your saved link scripts
+.jobs/              temporary files used by running jobs
+```
+
+## Command line
+
+All features are available without the app.
+
+**`hls_download.py`** — download a stream you already have the `.m3u8` link for:
+
+```bash
+python hls_download.py "https://…/master.m3u8" -o video.mp4 --referer "https://player-site/" \
+    --quality 720 --threads 8 --limit 50
+```
+
+**`stream_grab.py`** — open a page and save its main video:
+
+```bash
+python stream_grab.py "https://page" --show -o video.mp4 --quality 720
+python stream_grab.py "https://page" --print-only      # just show the stream link and headers
+```
+
+Options: `--show` (visible browser; finish with Enter or by closing the window), `--chrome`, `--match TEXT`, `--min-length 90`, `--pick`, `--threads`, `--limit`.
+
+**`bulk_grab.py`** — record once, then run a list:
+
+```bash
+python bulk_grab.py record "https://first-page" steps/my-site.json
+python bulk_grab.py run links.txt steps/my-site.json --steps-dir steps -o downloads \
+    --quality 720 --pages 2 --parallel 2 --threads 8 --limit 100 --retries 2
+```
+
+Run `python <script> --help` for every option.
+
+### Exit codes (`hls_download.py`)
+
+| Code | Meaning |
+|---|---|
+| 0 | OK |
+| 2 | Playlist unreadable / link expired |
+| 3 | Some pieces failed (progress is saved; running again resumes) |
+| 4 | DRM / unsupported encryption |
+| 5 | Disk or output folder problem |
+| 130 | Cancelled |
+
+## How it works
+
+1. **Find** — Playwright opens the page in Chromium (or your Chrome), replays the recorded clicks or waits for yours, and records every `.m3u8` request from every frame, along with its referer, cookies and user agent.
+2. **Choose** — each playlist is read and its total length measured; the longest one wins, because ads are short. Among equal lengths the master playlist (with the most qualities) is preferred.
+3. **Download** — the chosen quality's pieces are fetched in parallel with the same headers the browser used. Each request is retried with growing pauses, and an error page served instead of video is detected. AES-128 pieces are decrypted. Pieces that still fail get a second, slower pass.
+4. **Join** — the pieces are joined into one `.ts` file and remuxed to `.mp4` with ffmpeg when it's available.
+
+The app (`app.py`) is a small Python standard-library web server. It runs the scripts as background jobs and reads their progress events.
+
+## Troubleshooting
+
+| Problem | What to try |
+|---|---|
+| "the browser isn't installed" | `python -m playwright install chromium`, or tick *Use my installed Google Chrome* |
+| "no video stream was seen" | Use *Show browser window* and let the real video start playing before finishing |
+| Only ads are found | Let the real video play longer, or lower *Ignore shorter than* |
+| A replayed click is "NOT FOUND" | Raise *Wait for each button*, or record again on a more typical page |
+| "link expired" / HTTP 403 | Grab again for a fresh link; already-downloaded pieces are kept |
+| Files are `.ts`, not `.mp4` | Install ffmpeg and put it on your PATH |
+| Port 8777 is busy | Set `STREAM_GRABBER_PORT=8778` before starting |
+| The site blocks automated browsers | Use *Show browser window* and/or your installed Chrome |
+
+## Project layout
+
+```text
+app.py            local web app (UI + job runner)
+bulk_grab.py      record clicks; run a list with parallel find/download stages
+stream_grab.py    find the main video on one page
+hls_download.py   HLS downloader: retries, resume, AES-128, speed limit
+```
+
+## License
+
+No license file is included yet. Add one (for example MIT) before publishing if you want others to be able to reuse the code.
