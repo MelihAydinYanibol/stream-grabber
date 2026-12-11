@@ -62,6 +62,7 @@ def issue_token(site, vid):
     """Get a fresh stream link the way the player does (by loading the embed page)."""
     import re
     import urllib.request
-    html = urllib.request.urlopen(f"{site.player_base()}/embed/{vid}").read().decode()
+    base = f"http://127.0.0.1:{site.port}"   # not "localhost": on Windows that tries IPv6 first (slow)
+    html = urllib.request.urlopen(f"{base}/embed/{vid}").read().decode()
     tok = re.search(r"master\.m3u8\?t=(\w+)", html).group(1)
-    return f"{site.player_base()}/hls/{vid}/master.m3u8?t={tok}"
+    return f"{base}/hls/{vid}/master.m3u8?t={tok}"

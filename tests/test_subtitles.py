@@ -54,7 +54,7 @@ def test_no_subs(site, player_headers, tmp_path):
 
 
 def test_page_subtitles_thumbnails_and_duplicates(site, player_headers, tmp_path):
-    base = f"{site.player_base()}/page-subs/"
+    base = f"http://127.0.0.1:{site.port}/page-subs/"
     site.subtitles = False   # only the files the page loaded
     hd.download(issue_token(site, "1"), str(tmp_path / "v.ts"), player_headers, log=quiet,
                 page_subs=[base + "eng.vtt", base + "thumbs.vtt", base + "eng.vtt"])
@@ -64,13 +64,13 @@ def test_page_subtitles_thumbnails_and_duplicates(site, player_headers, tmp_path
 
 def test_page_subtitle_same_as_playlist_track_is_saved_once(site, player_headers, tmp_path):
     hd.download(issue_token(site, "1"), str(tmp_path / "v.ts"), player_headers, log=quiet,
-                page_subs=[f"{site.player_base()}/page-subs/eng.vtt"])
+                page_subs=[f"http://127.0.0.1:{site.port}/page-subs/eng.vtt"])
     assert sorted(os.listdir(tmp_path)) == ["v.en.srt", "v.tr.srt", "v.ts"]
 
 
 def test_many_page_subtitle_files_are_treated_as_pieces(site, player_headers, tmp_path):
     site.subtitles = False
-    pieces = [f"{site.player_base()}/page-subs/eng.vtt?p={i}" for i in range(12)]
+    pieces = [f"http://127.0.0.1:{site.port}/page-subs/eng.vtt?p={i}" for i in range(12)]
     log = []
     hd.download(issue_token(site, "1"), str(tmp_path / "v.ts"), player_headers, log=log.append, page_subs=pieces)
     assert os.listdir(tmp_path) == ["v.ts"]
@@ -80,7 +80,7 @@ def test_many_page_subtitle_files_are_treated_as_pieces(site, player_headers, tm
 def test_broken_subtitle_never_fails_the_video(site, player_headers, tmp_path):
     log = []
     out = hd.download(issue_token(site, "1"), str(tmp_path / "v.ts"), player_headers, log=log.append,
-                      page_subs=[f"{site.player_base()}/page-subs/missing.vtt"])
+                      page_subs=[f"http://127.0.0.1:{site.port}/page-subs/missing.vtt"])
     assert open(out, "rb").read() == site.expected("1")
     assert any("could not be saved" in line for line in log)
 

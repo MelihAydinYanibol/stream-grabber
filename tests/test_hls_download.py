@@ -80,10 +80,14 @@ def test_expired_link_keeps_pieces_and_resumes(site, player_headers, tmp_path):
 def test_cancel_stops_and_keeps_progress(site, player_headers, tmp_path):
     site.seg_delay = 0.3
     cancel = threading.Event()
-    threading.Timer(0.5, cancel.set).start()
+
+    def progress(done, total):
+        if done >= 1:
+            cancel.set()        # stop as soon as the first piece is saved
     with pytest.raises(hd.Cancelled):
-        dl(site, player_headers, tmp_path, threads=2, cancel=cancel)
-    assert os.path.isdir(str(tmp_path / "video1.ts.parts"))
+        dl(site, player_headers, tmp_path, threads=2, cancel=cancel, progress=progress)
+    parts = os.listdir(str(tmp_path / "video1.ts.parts"))
+    assert 1 <= len([p for p in parts if p.isdigit()]) < 6
 
 
 def test_progress_callback(site, player_headers, tmp_path):
