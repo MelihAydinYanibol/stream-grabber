@@ -35,7 +35,7 @@ It works the way download managers like IDM do: a real browser opens the page, t
 
 ## Requirements
 
-- Python **3.9+**
+- Python **3.10+**
 - [Playwright](https://playwright.dev/python/) (drives the browser) and `cryptography` (for AES-128 encrypted streams)
 - Optional: [ffmpeg](https://ffmpeg.org/) on your PATH to get `.mp4` files. Without it you get `.ts` files, which play fine in VLC and most players.
 
