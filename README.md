@@ -4,6 +4,8 @@ A small local tool for saving HLS (`.m3u8`) video streams from web pages — one
 
 It works the way download managers like IDM do: a real browser opens the page, the tool watches the network traffic for the video playlist the player requests, and then downloads the pieces with the same headers the browser used and joins them into one file.
 
+![Stream Grabber downloading a list of videos in bulk, with the live speed meter and per-link status](docs/screenshot.png)
+
 > **Use it responsibly.** Only download videos you have the right to save — your own uploads, content that is free to share, or content whose owner allows downloading. Downloading copyrighted material without permission is illegal in most countries, whatever tool is used. This project does not break DRM and will refuse DRM-protected streams.
 
 ---
