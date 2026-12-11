@@ -1,5 +1,8 @@
 # Stream Grabber
 
+> [!NOTE]
+> **This project is 100% AI-made ("vibe coded").** All of the code, tests and documentation were written by an AI assistant (Claude) from plain-language requests, without the code being written or line-by-line reviewed by a person. It's tested against a fake video site, but expect rough edges, and read the code before relying on it.
+
 [![Tests](https://github.com/MelihAydinYanibol/stream-grabber/actions/workflows/tests.yml/badge.svg)](https://github.com/MelihAydinYanibol/stream-grabber/actions/workflows/tests.yml)
 
 A small local tool for saving HLS (`.m3u8`) video streams from web pages — one at a time or in bulk — with a browser-based interface.
@@ -99,7 +102,7 @@ VLC, Jellyfin, Plex and most other players pick these up by themselves. Two kind
 - **Subtitle tracks in the stream's playlist** (`#EXT-X-MEDIA:TYPE=SUBTITLES`), including ones split into many small pieces, which are joined and cleaned of repeats.
 - **Subtitle files the page's player loads itself** (`.vtt` / `.srt` requests), as many embed players do. Seek-bar preview files (also `.vtt`) are recognised and skipped, and a track that's identical to one already saved isn't saved twice.
 
-Subtitles are downloaded before the video, while the link is still fresh, and a subtitle that fails never fails the video. Under *Settings* you can turn them off, keep only some languages (e.g. `en,tr`; `en` also matches `en-US` and `eng`), and choose `.srt` (default) or `.vtt`. On the command line: `--no-subs`, `--sub-langs en,tr`, `--sub-format vtt`.
+Subtitles are downloaded before the video, while the link is still fresh, and a subtitle that fails never fails the video. The **Download subtitles** checkbox on the *One video* and *Bulk* tabs turns them on or off. Under *Settings* you can keep only some languages (e.g. `en,tr`; `en` also matches `en-US` and `eng`), and choose `.srt` (default) or `.vtt`. On the command line: `--no-subs`, `--sub-langs en,tr`, `--sub-format vtt`.
 
 ## Jobs and resuming
 

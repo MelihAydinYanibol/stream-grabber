@@ -858,7 +858,15 @@ header h1{font-size:17px;margin:0;font-weight:650;letter-spacing:.2px}
 display:grid;place-items:center;color:#06120d;font-weight:800;font-size:14px}
 .deps{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap}
 .pill{font-size:12px;padding:3px 9px;border-radius:99px;background:var(--panel2);color:var(--dim);border:1px solid var(--line)}
-.pill.ok{color:var(--acc)}.pill.no{color:var(--bad);border-color:#5a2a2a}
+.pill.ok{color:var(--acc)}.pill.no{color:var(--bad);border-color:#5a2a2a}.pill.warn{color:var(--warn);border-color:#5b4a1c}
+.deps{position:relative}.deps>.pill{cursor:pointer;user-select:none;padding:5px 11px;font-size:12.5px}
+.depmenu{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:8;min-width:300px;background:var(--panel);
+border:1px solid var(--line);border-radius:10px;padding:6px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.deps:hover .depmenu,.deps.open .depmenu{display:block}
+.deps::after{content:"";position:absolute;left:0;right:0;top:100%;height:8px}
+.dep{display:flex;gap:10px;align-items:flex-start;padding:7px 9px;border-radius:7px;font-size:13px}
+.dep+.dep{border-top:1px solid var(--line)}.dep i{font-style:normal;width:14px}.dep.ok i{color:var(--acc)}.dep.no i{color:var(--bad)}.dep.opt i{color:var(--warn)}
+.dep div{flex:1}.dep small{display:block;color:var(--dim);font-size:11.5px}
 main{display:grid;grid-template-columns:minmax(380px,460px) 1fr;gap:18px;padding:18px 22px;max-width:1500px;margin:auto}
 @media(max-width:900px){main{grid-template-columns:1fr}}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r)}
@@ -972,6 +980,7 @@ font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre;color:#c9cfdb}
    <div class="row"><div><label>Connections</label><input id="s-threads" class="pers" type="number" value="8" min="1" max="64"></div>
    <div><label>Speed limit (Mbps, 0 = none)</label><input id="s-limit" class="pers" type="number" value="0" min="0" step="any"></div></div>
    <label class="check"><input type="checkbox" id="s-show" checked> Show browser window (you click through steps & ads)</label>
+   <label class="check"><input type="checkbox" class="subs-cb" checked> Download subtitles (when the video has them)</label>
    <details><summary>Advanced</summary>
     <div class="row"><div><label>Only streams containing</label><input id="s-match" placeholder="e.g. vidmoly"></div>
     <div><label>Ignore shorter than (s)</label><input id="s-min" type="number" value="90"></div></div></details>
@@ -1009,6 +1018,7 @@ font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre;color:#c9cfdb}
    <div><label>Speed limit, total (Mbps, 0 = none)</label><input id="b-limit" class="pers" type="number" value="0" min="0" step="any"></div></div>
    <p class="hint">Pages are only opened a little ahead of the downloads, so found links don't expire while waiting. You can change the speed limit while it runs.</p>
    <label class="check"><input type="checkbox" id="b-show"> Show browser while it works</label>
+   <label class="check"><input type="checkbox" class="subs-cb" checked> Download subtitles (when the videos have them)</label>
    <label class="check"><input type="checkbox" id="b-auto" checked> Use the steps recorded on each link's own site (for alternatives on other sites)</label>
    <details><summary>Advanced</summary>
     <div class="row"><div><label>Only streams containing</label><input id="b-match" placeholder="e.g. vidmoly"></div>
@@ -1030,10 +1040,9 @@ font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre;color:#c9cfdb}
    <details><summary>Settings</summary>
     <label>Download folder</label><input id="g-out">
     <label class="check"><input type="checkbox" id="g-chrome"> Use my installed Google Chrome instead of the bundled browser</label>
-    <label class="check"><input type="checkbox" id="g-subs" checked> Save subtitles when the video has them</label>
     <div class="row"><div><label>Subtitle languages</label><input id="g-sublangs" placeholder="all — or e.g. en,tr"></div>
     <div><label>Subtitle format</label><select id="g-subfmt"><option value="srt">.srt (works everywhere)</option><option value="vtt">.vtt</option></select></div></div>
-    <p class="hint">Subtitles are saved next to the video as <i>name.language.srt</i>, which players like VLC pick up by themselves.</p>
+    <p class="hint">Used when <b>Download subtitles</b> is ticked. Subtitles are saved next to the video as <i>name.language.srt</i>, which players like VLC pick up by themselves.</p>
    </details></div>
  </div>
 </div>
@@ -1085,9 +1094,11 @@ countLinks();
 let selJob=null, logHave=0, state=null;
 function go(btn,err,path,body){$(err).textContent='';$(btn).disabled=true;
  api(path,body).then(r=>{selectJob(r.id);refresh()}).catch(e=>$(err).textContent=e.message==='Failed to fetch'?'Can’t reach the app – is it still running?':e.message).finally(()=>$(btn).disabled=false)}
-const subOpts=()=>({subs:$('#g-subs').checked,sub_langs:$('#g-sublangs').value,sub_format:$('#g-subfmt').value});
-for(const[id,k,d]of[['#g-subs','subs',true],['#g-sublangs','sublangs',''],['#g-subfmt','subfmt','srt']]){const el=$(id),pr=el.type==='checkbox'?'checked':'value';
- el[pr]=store.get(k,d);el.addEventListener('change',()=>store.set(k,el[pr]))}
+const subOpts=()=>({subs:store.get('subs',true),sub_langs:$('#g-sublangs').value,sub_format:$('#g-subfmt').value});
+// the "Download subtitles" boxes on the One video and Bulk tabs are one setting
+$$('.subs-cb').forEach(cb=>{cb.checked=store.get('subs',true);cb.onchange=()=>{store.set('subs',cb.checked);$$('.subs-cb').forEach(o=>o.checked=cb.checked)}});
+for(const[id,k,d]of[['#g-sublangs','sublangs',''],['#g-subfmt','subfmt','srt']]){const el=$(id);
+ el.value=store.get(k,d);el.addEventListener('change',()=>store.set(k,el.value))}
 $('#s-go').onclick=()=>go('#s-go','#s-err','/api/single',{...subOpts(),url:$('#s-url').value,name:$('#s-name').value,quality:$('#s-q').value,
  show:$('#s-show').checked,match:$('#s-match').value,min_length:$('#s-min').value,chrome:$('#g-chrome').checked,out:outDir(),
  threads:$('#s-threads').value,limit:$('#s-limit').value});
@@ -1238,15 +1249,23 @@ function renderMeter(){const n=state.net||{bps:0,hist:[],bytes:0};$('#rate').tex
  g.clearRect(0,0,W,Ht);const mx=Math.max(...H,1);if(!H.length)return;const step=W/(H.length-1);
  g.beginPath();H.forEach((v,i)=>{const x=i*step,y=Ht-2-(v/mx)*(Ht-4);i?g.lineTo(x,y):g.moveTo(x,y)});
  g.strokeStyle='#4fd1a5';g.lineWidth=1.5;g.stroke();g.lineTo(W,Ht);g.lineTo(0,Ht);g.closePath();g.fillStyle='rgba(79,209,165,.15)';g.fill()}
-function renderDeps(){const d=state.deps,box=$('#deps');box.replaceChildren();
- for(const[k,t]of[['scripts','scripts'],['playwright','playwright'],['browser','browser'],['cryptography','cryptography'],['ffmpeg','ffmpeg']])
-  box.append(h('span',{class:'pill '+(d[k]?'ok':'no'),title:k==='ffmpeg'?'Optional: without it files are saved as .ts (plays in VLC)':''},(d[k]?'✓ ':'✕ ')+t));
+const DEPS=[['scripts','Scripts','hls_download.py, stream_grab.py and bulk_grab.py next to app.py'],
+ ['playwright','Playwright','drives the browser'],['browser','Browser','Chromium for Playwright (or your installed Chrome)'],
+ ['cryptography','cryptography','for AES-128 encrypted streams'],['ffmpeg','ffmpeg','makes .mp4 files (without it you get .ts, which plays in VLC)',true]];
+let depsSig='';
+function renderDeps(){const d=state.deps,box=$('#deps');const sig=JSON.stringify(d);
+ if(sig!==depsSig){depsSig=sig;const have=DEPS.filter(x=>d[x[0]]).length,reqMiss=DEPS.some(x=>!x[3]&&!d[x[0]]);
+  box.replaceChildren(h('span',{class:'pill '+(reqMiss?'no':have<DEPS.length?'warn':'ok'),title:'Click to keep this open',
+    onclick:e=>{e.stopPropagation();box.classList.toggle('open')}},`${reqMiss?'✕':have<DEPS.length?'!':'✓'} Dependencies ${have}/${DEPS.length}`),
+   h('div',{class:'depmenu',onclick:e=>e.stopPropagation()},DEPS.map(([k,name,desc,opt])=>h('div',{class:'dep '+(d[k]?'ok':opt?'opt':'no')},
+    h('i',{},d[k]?'✓':opt?'–':'✕'),h('div',{},name+(opt?' (optional)':''),h('small',{},d[k]?desc:(opt?'not installed · ':'missing · ')+desc))))))}
  const miss=[];if(!d.scripts)miss.push('put hls_download.py, stream_grab.py and bulk_grab.py next to app.py');
  if(!d.playwright||!d.cryptography)miss.push('install the Python packages');if(d.playwright&&!d.browser&&!$('#g-chrome').checked)miss.push('install the browser (or tick “Use my installed Chrome” in Settings)');
  $('#setup').style.display=miss.length?'block':'none';$('#setup').style.marginBottom=miss.length?'18px':'0';$('#setupMsg').textContent=miss.join('; ')+'.';
  $('#instPk').style.display=(!d.playwright||!d.cryptography)?'':'none';$('#instBr').style.display=(d.playwright&&!d.browser)?'':'none';
  if(!$('#g-out').value)$('#g-out').placeholder=state.default_out}
 
+document.addEventListener('click',()=>$('#deps').classList.remove('open'));
 let fails=0;
 async function refresh(){let s;try{s=await api('/api/state?out='+encodeURIComponent(outDir()))}catch(e){
   if(++fails>=2)$('#banner').style.display='block';return}
