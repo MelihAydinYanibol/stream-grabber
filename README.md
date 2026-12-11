@@ -245,4 +245,4 @@ tests/            test suite and the fake video site it runs against
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GNU General Public License v3.0 (GPL-3.0) — see [LICENSE](LICENSE). You can use, change and share this project, but if you share a changed version, it has to stay open source under the same license.
