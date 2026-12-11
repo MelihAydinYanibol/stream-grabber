@@ -26,6 +26,9 @@ Options:
   --print-only       show the chosen link + headers, don't download
   --threads 8        connections used for the download
   --limit 20         speed limit in Mbps (0 = no limit)
+  --no-subs          don't save subtitles (saved by default when there are any)
+  --sub-langs en,tr  only these subtitle languages
+  --sub-format vtt   subtitle format (default srt)
 Keep hls_download.py in the same folder.
 """
 import argparse
@@ -90,8 +93,13 @@ def fail(msg, code=1):
     sys.exit(code)
 
 
+def is_sub_url(u):
+    return u.split("?")[0].split("#")[0].lower().endswith(hd.SUB_EXTS)
+
+
 def capture(args):
     found = {}  # url -> {"headers":..., "frame":..., "t":...}
+    subs = []   # subtitle files the page loaded directly (player caption tracks)
     cookies = []
     stop = threading.Event()
 
@@ -122,6 +130,8 @@ def capture(args):
                 found[u] = {"headers": headers, "frame": req.frame.url if req.frame else "",
                             "t": time.time()}
                 print(f"  caught stream #{len(found)}: {u[:100]}{'...' if len(u) > 100 else ''}")
+            elif is_sub_url(u) and u not in subs:
+                subs.append(u)
 
         ctx.on("request", on_request)
         if not args.show:  # in automatic mode, close ad pop-up tabs
@@ -156,7 +166,7 @@ def capture(args):
             browser.close()
         except Exception:
             pass
-    return found, cookies
+    return found, cookies, subs
 
 
 def cookie_header(cookies, url):
@@ -197,6 +207,9 @@ def measure(url, info, cookies):
             text = hd.fetch(media_url, h, retries=2).decode("utf-8", "replace")
         except Exception:
             return None
+    pieces = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith("#")]
+    if pieces and all(is_sub_url(p) for p in pieces):
+        return None  # a subtitle playlist, not a video
     dur = 0.0
     for line in text.splitlines():
         if line.startswith("#EXTINF:"):
@@ -230,9 +243,10 @@ def main():
     ap.add_argument("--limit", type=float, default=0, help="speed limit in Mbps (0 = none)")
     ap.add_argument("--control", help="file with {\"limit_mbps\": X} to change the limit live")
     ap.add_argument("--events", action="store_true", help="machine-readable progress (for the app)")
+    hd.add_sub_args(ap)
     a = ap.parse_args()
 
-    found, cookies = capture(a)
+    found, cookies, subs = capture(a)
     if a.match:
         found = {u: v for u, v in found.items() if a.match.lower() in u.lower()}
     if not found:
@@ -283,6 +297,10 @@ def main():
         cmd += ["--control", a.control]
     if a.events:
         cmd.append("--events")
+    cmd += hd.sub_cli_flags(a)
+    if not a.no_subs:
+        for s in subs:
+            cmd += ["--sub", s]
     if h.get("referer"):
         cmd += ["--referer", h["referer"]]
     if h.get("user-agent"):

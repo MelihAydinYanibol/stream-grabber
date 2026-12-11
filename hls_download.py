@@ -12,6 +12,10 @@ Usage:
   --control F   JSON file checked every second; {"limit_mbps": 10} changes the
                 limit while downloading (used by the app)
   --events      print machine-readable progress lines (used by the app)
+  --no-subs     don't save subtitles (saved by default when the stream has them)
+  --sub-langs   only these subtitle languages, e.g. en,tr
+  --sub-format  srt (default) or vtt
+  --sub URL     an extra subtitle file to save next to the video (repeatable)
 
 Needs only the Python standard library. AES-128 encrypted streams additionally
 need:  pip install cryptography
@@ -25,6 +29,9 @@ Reliability:
     <output>.parts until the file is complete)
   * an error page served instead of video is detected and retried
 
+Subtitles listed in the playlist are saved next to the video as
+<name>.<language>.srt; a subtitle that fails never fails the video.
+
 Exit codes: 0 ok | 2 playlist unreadable / link expired | 3 some pieces failed
             4 DRM / unsupported | 5 disk / output problem | 130 cancelled
 
@@ -37,6 +44,7 @@ import concurrent.futures as cf
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -251,11 +259,11 @@ def pick_variant(text, base, quality, log=print):
                     height = int(res.split("x")[1]) if "x" in res else 0
                 except ValueError:
                     height = 0
-                variants.append((bw, height, res, urljoin(base, uri)))
+                variants.append((bw, height, res, urljoin(base, uri), attrs.get("SUBTITLES")))
     if not variants:
-        return None, None
-    variants.sort()
-    log("Available qualities: " + ", ".join(f"{res} ({bw // 1000} kbps)" for bw, h, res, _ in variants))
+        return None, None, None
+    variants.sort(key=lambda v: v[:4])
+    log("Available qualities: " + ", ".join(f"{v[2]} ({v[0] // 1000} kbps)" for v in variants))
     if quality == "worst":
         chosen = variants[0]
     elif str(quality).isdigit():
@@ -264,7 +272,7 @@ def pick_variant(text, base, quality, log=print):
     else:
         chosen = variants[-1]
     log(f"Chosen: {chosen[2]} ({chosen[0] // 1000} kbps)")
-    return chosen[3], chosen[2]
+    return chosen[3], chosen[2], chosen[4]
 
 
 def parse_media(text, base):
@@ -321,14 +329,201 @@ def total_duration(text):
     return d
 
 
+# ------------------------------------------------------------------ subtitles
+SUB_EXTS = (".vtt", ".webvtt", ".srt")
+_TS = r"(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}"
+
+
+def subtitle_tracks(master_text, base, group=None):
+    """Subtitle renditions listed in a master playlist (#EXT-X-MEDIA:TYPE=SUBTITLES).
+    group: the chosen quality's SUBTITLES group; other groups are ignored."""
+    tracks = []
+    for line in master_text.splitlines():
+        line = line.strip()
+        if not line.startswith("#EXT-X-MEDIA:"):
+            continue
+        a = parse_attrs(line.split(":", 1)[1])
+        if a.get("TYPE", "").upper() != "SUBTITLES" or not a.get("URI"):
+            continue
+        if group and a.get("GROUP-ID") and a["GROUP-ID"] != group:
+            continue
+        tracks.append({"url": urljoin(base, a["URI"]), "lang": a.get("LANGUAGE", ""),
+                       "name": a.get("NAME", ""), "forced": a.get("FORCED", "").upper() == "YES",
+                       "sdh": "describes-music-and-sound" in a.get("CHARACTERISTICS", "")})
+    return tracks
+
+
+def _clean_label(s):
+    return re.sub(r"[^\w-]+", "-", s or "").strip("-_")[:24]
+
+
+def track_label(t):
+    label = _clean_label(t.get("lang")) or _clean_label(t.get("name"))
+    if t.get("forced"):
+        label += ".forced"
+    elif t.get("sdh"):
+        label += ".sdh"
+    return label
+
+
+def page_sub_label(url):
+    """A label for a subtitle file the page loaded directly: its file name, if it's short and
+    readable ('eng.vtt' -> 'eng'), else ''."""
+    stem = os.path.splitext(url.split("?")[0].rstrip("/").rsplit("/", 1)[-1])[0]
+    stem = _clean_label(stem)
+    if not stem or len(stem) > 16 or re.search(r"\d{5,}|[0-9a-f]{10,}", stem, re.I):
+        return ""
+    return stem
+
+
+def wanted(label, track, langs):
+    """langs: list like ['en', 'tr']; empty = every language."""
+    if not langs:
+        return True
+    cands = [(track.get("lang") or "").lower(), (track.get("name") or "").lower(), (label or "").lower()]
+    return any(c and c.startswith(l) for l in langs for c in cands)  # 'en' matches en-US, eng, English
+
+
+def _cue_blocks(text):
+    """Cue blocks (timing line + text) of one WebVTT or SRT file, in order."""
+    text = text.lstrip("﻿").replace("\r\n", "\n").replace("\r", "\n")
+    out = []
+    for block in re.split(r"\n\s*\n", text):
+        lines = block.strip("\n").split("\n")
+        i = next((k for k, l in enumerate(lines) if "-->" in l), None)
+        if i is None:
+            continue  # WEBVTT header, X-TIMESTAMP-MAP, NOTE, STYLE, REGION, SRT numbers...
+        timing = lines[i].strip()
+        body = "\n".join(lines[i + 1:]).strip()
+        if body:
+            out.append((timing, body))
+    return out
+
+
+def is_thumbnail_track(text):
+    """Players use WebVTT files for seek-bar preview images too; those aren't subtitles."""
+    cues = _cue_blocks(text)
+    if not cues:
+        return True
+    pics = sum(1 for _, b in cues if re.search(r"\.(jpe?g|png|webp)(\?|#|$)|#xywh=", b, re.I))
+    return pics > len(cues) / 2
+
+
+def merge_cues(texts):
+    """Join the cues of several pieces into one list, dropping repeats (a cue that spans
+    two pieces is often included in both)."""
+    seen, cues = set(), []
+    for t in texts:
+        for c in _cue_blocks(t):
+            if c not in seen:
+                seen.add(c)
+                cues.append(c)
+    return cues
+
+
+def _srt_time(t):
+    t = t.replace(",", ".")
+    parts = t.split(":")
+    if len(parts) == 2:
+        parts.insert(0, "0")
+    h, m, s = parts
+    sec, _, ms = s.partition(".")
+    return f"{int(h):02d}:{int(m):02d}:{int(sec):02d},{(ms + '000')[:3]}"
+
+
+def to_srt(cues):
+    out = []
+    for timing, body in cues:
+        m = re.match(rf"\s*({_TS})\s*-->\s*({_TS})", timing)
+        if not m:
+            continue
+        body = re.sub(r"</?(c|v|i|b|u|ruby|rt|lang)(\.[^\s>]*)?(\s[^>]*)?>", lambda x: (
+            x.group(0) if x.group(1) in ("i", "b", "u") and not x.group(2) else ""), body)
+        body = re.sub(r"<\d[^>]*>", "", body)  # karaoke timestamps
+        out.append(f"{len(out) + 1}\n{_srt_time(m.group(1))} --> {_srt_time(m.group(2))}\n{body}\n")
+    return "\n".join(out)
+
+
+def to_vtt(cues):
+    def fix(timing):
+        return re.sub(r"(\d),(\d)", r"\1.\2", timing)
+    return "WEBVTT\n\n" + "\n".join(f"{fix(t)}\n{b}\n" for t, b in cues)
+
+
+def fetch_subtitle(url, headers, retries=4, bw=None, cancel=None, skip=None):
+    """Text of a subtitle track: a single .vtt/.srt file, or an HLS playlist of WebVTT pieces.
+    skip: set; the piece URLs of playlists are added to it."""
+    text = fetch(url, headers, retries=retries, bw=bw, cancel=cancel).decode("utf-8", "replace")
+    if not text.lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
+        return [text]
+    if "#EXT-X-STREAM-INF" in text:
+        raise FetchError("subtitle link is a video playlist")
+    pieces = [s[0] for s in parse_media(text, url)]
+    if skip is not None:
+        skip.update(p.split("?")[0] for p in pieces)
+    return [fetch(p, headers, retries=retries, bw=bw, cancel=cancel).decode("utf-8", "replace") for p in pieces]
+
+
+def fetch_subtitles(tracks, headers, bw=None, cancel=None, log=print, retries=4):
+    """Download subtitle tracks into memory -> list of (label, cues).
+    Done before the video pieces, while the link is still fresh; written to disk with
+    write_subtitles() once the video is saved. Failures are logged, never raised."""
+    got, skip, contents = [], set(), set()
+    for t in tracks:
+        if t["url"].split("?")[0] in skip:
+            continue  # a piece of a subtitle playlist we already have
+        name = t.get("label") or t["url"][-40:]
+        try:
+            texts = fetch_subtitle(t["url"], headers, retries=retries, bw=bw, cancel=cancel, skip=skip)
+            if t.get("from_page") and all(is_thumbnail_track(x) for x in texts):
+                continue
+            cues = merge_cues(texts)
+            if not cues:
+                log(f"Subtitles: '{name}' had no text; skipped")
+            elif tuple(cues) not in contents:  # not the same subtitle again (page + playlist)
+                contents.add(tuple(cues))
+                got.append((t.get("label") or "sub", cues))
+        except Cancelled:
+            raise
+        except Exception as e:
+            log(f"Warning: subtitle '{name}' could not be saved ({e})")
+    return got
+
+
+def write_subtitles(video_path, subs, fmt="srt", log=print):
+    """Save (label, cues) pairs next to the video as <name>.<label>.srt. Returns the paths."""
+    base = os.path.splitext(video_path)[0]
+    saved, used = [], set()
+    for label, cues in subs:
+        name, n = label, 2
+        while name in used:
+            name, n = f"{label}{n}", n + 1
+        used.add(name)
+        path = f"{base}.{name}.{'vtt' if fmt == 'vtt' else 'srt'}"
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+                f.write(to_vtt(cues) if fmt == "vtt" else to_srt(cues))
+            os.replace(path + ".tmp", path)
+            saved.append(path)
+        except OSError as e:
+            log(f"Warning: couldn't write {os.path.basename(path)} ({e})")
+    if saved:
+        log("Subtitles saved: " + ", ".join(os.path.basename(p) for p in saved))
+    return saved
+
+
 # ------------------------------------------------------------------ download
 def download(url, output, headers, quality="best", threads=8, retries=6, bw=None,
-             log=print, progress=None, cancel=None):
+             log=print, progress=None, cancel=None, subs=True, sub_langs=None, sub_format="srt",
+             page_subs=None):
     """Download one HLS stream to `output`. Returns the saved file path.
 
-    bw:       shared Bandwidth (limit + meter); None = unlimited, unmetered
-    progress: callback(done_pieces, total_pieces) after every piece
-    cancel:   threading.Event; set it to stop (raises Cancelled, progress is kept)
+    bw:        shared Bandwidth (limit + meter); None = unlimited, unmetered
+    progress:  callback(done_pieces, total_pieces) after every piece
+    cancel:    threading.Event; set it to stop (raises Cancelled, progress is kept)
+    subs:      also save the stream's subtitles next to the video (never fails the video)
+    sub_langs: e.g. ['en', 'tr'] to keep only those; None/empty = all
+    page_subs: URLs of subtitle files the page loaded directly (outside the playlist)
     Raises a DLError subclass on failure.
     """
     threads = max(1, int(threads))
@@ -338,7 +533,8 @@ def download(url, output, headers, quality="best", threads=8, retries=6, bw=None
         raise PlaylistError(f"could not read the playlist: {e}")
     if not text.lstrip().startswith("#EXTM3U"):
         raise PlaylistError("the link did not return a playlist (expired token or missing referer?)")
-    variant, _res = pick_variant(text, url, quality, log)
+    variant, _res, sub_group = pick_variant(text, url, quality, log)
+    sub_tracks = subtitle_tracks(text, url, sub_group) if subs else []
     if variant:
         url = variant
         try:
@@ -353,6 +549,26 @@ def download(url, output, headers, quality="best", threads=8, retries=6, bw=None
     segments = parse_media(text, url)
     if not segments:
         raise PlaylistError("no video pieces found in playlist")
+
+    sub_data = []
+    if subs:
+        langs = [l.strip().lower() for l in (sub_langs or []) if l.strip()]
+        tracks = []
+        for t in sub_tracks:
+            t["label"] = track_label(t)
+            if wanted(t["label"], t, langs):
+                tracks.append(t)
+        page_subs = list(dict.fromkeys(page_subs or []))
+        if len(page_subs) > 8:  # that many files = pieces of a subtitle playlist, not separate tracks
+            log(f"Subtitles: ignoring {len(page_subs)} subtitle pieces the page loaded")
+            page_subs = []
+        for i, u in enumerate(page_subs, 1):
+            label = page_sub_label(u)
+            t = {"url": u, "label": label or f"sub{i}", "from_page": True}
+            if wanted(label, t, langs) or (not label and not langs):
+                tracks.append(t)
+        if tracks:
+            sub_data = fetch_subtitles(tracks, headers, bw=bw, cancel=cancel, log=log, retries=min(retries, 4))
     log(f"{len(segments)} segments, {threads} connections")
 
     out_dir = os.path.dirname(os.path.abspath(output))
@@ -488,6 +704,9 @@ def download(url, output, headers, quality="best", threads=8, retries=6, bw=None
         if output.lower().endswith(".mp4"):
             log("ffmpeg not found; saved as .ts instead (plays fine in VLC).")
     shutil.rmtree(tmpdir, ignore_errors=True)
+
+    if sub_data:
+        write_subtitles(result, sub_data, sub_format, log=log)
     return result
 
 
@@ -512,6 +731,27 @@ def read_control(path):
         return None
 
 
+def add_sub_args(p):
+    p.add_argument("--no-subs", action="store_true", help="don't save subtitles")
+    p.add_argument("--sub-langs", default="", help="only these subtitle languages, e.g. en,tr (default: all)")
+    p.add_argument("--sub-format", choices=("srt", "vtt"), default="srt", help="subtitle file format (default srt)")
+
+
+def sub_kwargs(args):
+    return {"subs": not args.no_subs, "sub_format": args.sub_format,
+            "sub_langs": [l for l in args.sub_langs.split(",") if l.strip()]}
+
+
+def sub_cli_flags(args):
+    """The same subtitle options, as command-line flags for another script."""
+    f = ["--sub-format", args.sub_format]
+    if args.no_subs:
+        f.append("--no-subs")
+    if args.sub_langs:
+        f += ["--sub-langs", args.sub_langs]
+    return f
+
+
 def main():
     p = argparse.ArgumentParser(description="Download an HLS stream to one file.")
     p.add_argument("url", help=".m3u8 URL (master or media playlist)")
@@ -525,6 +765,9 @@ def main():
     p.add_argument("--retries", type=int, default=6, help="tries per request")
     p.add_argument("--control", help="JSON file with {\"limit_mbps\": X}, re-read every second")
     p.add_argument("--events", action="store_true", help="machine-readable progress lines")
+    add_sub_args(p)
+    p.add_argument("--sub", action="append", default=[], metavar="URL",
+                   help="extra subtitle file to save (.vtt/.srt or a subtitle playlist); repeatable")
     args = p.parse_args()
 
     bw = Bandwidth(Bandwidth.mbps_to_bytes(args.limit))
@@ -565,7 +808,8 @@ def main():
         emit(f"Speed limit: {args.limit:g} Mbps")
     try:
         result = download(args.url, args.output, headers, args.quality, args.threads, args.retries,
-                          bw=bw, log=emit, progress=on_progress, cancel=cancel)
+                          bw=bw, log=emit, progress=on_progress, cancel=cancel, **sub_kwargs(args),
+                          page_subs=args.sub)
         finished.set()
         if not args.events:
             print()

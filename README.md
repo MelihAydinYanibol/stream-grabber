@@ -1,5 +1,7 @@
 # Stream Grabber
 
+[![Tests](https://github.com/MelihAydinYanibol/stream-grabber/actions/workflows/tests.yml/badge.svg)](https://github.com/MelihAydinYanibol/stream-grabber/actions/workflows/tests.yml)
+
 A small local tool for saving HLS (`.m3u8`) video streams from web pages — one at a time or in bulk — with a browser-based interface.
 
 It works the way download managers like IDM do: a real browser opens the page, the tool watches the network traffic for the video playlist the player requests, and then downloads the pieces with the same headers the browser used and joins them into one file.
@@ -21,6 +23,8 @@ It works the way download managers like IDM do: a real browser opens the page, t
   - **alternative links** for each video (`main | alt1 | alt2`) tried in order
   - automatic retries; expired links are refreshed by reopening the page, and downloads resume from the pieces already saved
   - skipping of videos already downloaded, so a list can be re-run safely
+- **Subtitles** — subtitle tracks that come with the video are saved next to it as `.srt` (or `.vtt`), with an optional language filter.
+- **Jobs survive a restart** — the job list is saved; jobs that were running when the app closed can be resumed with one click, keeping everything already downloaded.
 - **Links tab** — write a short Python script that prints links (numbered episodes, pages scraped from a listing, …) and send the result straight to Bulk. Templates included.
 - **Live speed meter** (e.g. `↓ 81.2 Mbps`) with a graph, per-job speed and data used, and per-link status/progress.
 - Clear error messages with hints, `failed.txt` / `report.json` after each bulk run, and a one-click **Retry failed**.
@@ -80,6 +84,29 @@ https://site-a.example/show/ep-3 | https://site-b.example/watch/ep-3 | https://s
 - The **first link identifies the line**: it decides the file name and whether the video was already downloaded.
 - With *"Use the steps recorded on each link's own site"* (on by default), each link uses the recording made on its own site — so record each site you use for alternatives once. Otherwise, the steps chosen in the dropdown are used.
 
+## Subtitles
+
+When a video has subtitles, they're saved next to it in the same folder:
+
+```text
+001 - My Show - Episode 1.mp4
+001 - My Show - Episode 1.en.srt
+001 - My Show - Episode 1.tr.srt
+```
+
+VLC, Jellyfin, Plex and most other players pick these up by themselves. Two kinds are found:
+
+- **Subtitle tracks in the stream's playlist** (`#EXT-X-MEDIA:TYPE=SUBTITLES`), including ones split into many small pieces, which are joined and cleaned of repeats.
+- **Subtitle files the page's player loads itself** (`.vtt` / `.srt` requests), as many embed players do. Seek-bar preview files (also `.vtt`) are recognised and skipped, and a track that's identical to one already saved isn't saved twice.
+
+Subtitles are downloaded before the video, while the link is still fresh, and a subtitle that fails never fails the video. Under *Settings* you can turn them off, keep only some languages (e.g. `en,tr`; `en` also matches `en-US` and `eng`), and choose `.srt` (default) or `.vtt`. On the command line: `--no-subs`, `--sub-langs en,tr`, `--sub-format vtt`.
+
+## Jobs and resuming
+
+The job list is saved in `.jobs/` and comes back when you start the app again. If the app was closed (or crashed) while jobs were running, they're marked **interrupted** and a bar above the job list offers **Resume all**. Any stopped, failed or interrupted download also has a **Resume** button.
+
+Resuming runs the same job again in the same place: videos that finished are kept, half-done ones continue from the pieces already saved, and the rest are downloaded as usual. A resumed "One video" job with *Show browser window* needs you to click through the page again. *Clear finished* removes jobs from the list (and their saved state).
+
 ## Links tab (link generator)
 
 Write Python that **prints one link per line**. Every printed line that starts with `http` becomes a link (a line like `a | b | c` becomes one link with alternatives). Anything else you print is shown as a message. `Ctrl+Enter` runs the script.
@@ -122,7 +149,7 @@ downloads/          your videos (change the folder under Settings)
   *.parts/          pieces of unfinished downloads (removed when a video completes)
 steps/              your recorded click steps (one .json per recording)
 generators/         your saved link scripts
-.jobs/              temporary files used by running jobs
+.jobs/              saved job list (one .job.json per job) and each bulk job's link list
 ```
 
 ## Command line
@@ -143,7 +170,7 @@ python stream_grab.py "https://page" --show -o video.mp4 --quality 720
 python stream_grab.py "https://page" --print-only      # just show the stream link and headers
 ```
 
-Options: `--show` (visible browser; finish with Enter or by closing the window), `--chrome`, `--match TEXT`, `--min-length 90`, `--pick`, `--threads`, `--limit`.
+Options: `--show` (visible browser; finish with Enter or by closing the window), `--chrome`, `--match TEXT`, `--min-length 90`, `--pick`, `--threads`, `--limit`, `--no-subs`, `--sub-langs`, `--sub-format`.
 
 **`bulk_grab.py`** — record once, then run a list:
 
@@ -171,7 +198,7 @@ Run `python <script> --help` for every option.
 1. **Find** — Playwright opens the page in Chromium (or your Chrome), replays the recorded clicks or waits for yours, and records every `.m3u8` request from every frame, along with its referer, cookies and user agent.
 2. **Choose** — each playlist is read and its total length measured; the longest one wins, because ads are short. Among equal lengths the master playlist (with the most qualities) is preferred.
 3. **Download** — the chosen quality's pieces are fetched in parallel with the same headers the browser used. Each request is retried with growing pauses, and an error page served instead of video is detected. AES-128 pieces are decrypted. Pieces that still fail get a second, slower pass.
-4. **Join** — the pieces are joined into one `.ts` file and remuxed to `.mp4` with ffmpeg when it's available.
+4. **Join** — the pieces are joined into one `.ts` file and remuxed to `.mp4` with ffmpeg when it's available. Subtitles fetched at the start are written next to it.
 
 The app (`app.py`) is a small Python standard-library web server. It runs the scripts as background jobs and reads their progress events.
 
@@ -187,14 +214,30 @@ The app (`app.py`) is a small Python standard-library web server. It runs the sc
 | Files are `.ts`, not `.mp4` | Install ffmpeg and put it on your PATH |
 | Port 8777 is busy | Set `STREAM_GRABBER_PORT=8778` before starting |
 | The site blocks automated browsers | Use *Show browser window* and/or your installed Chrome |
+| No subtitles were saved | The video may have none, or the player only loads them when you turn captions on: use *Show browser window* and switch them on |
+
+## Tests
+
+The tests run against a fake video site (`tests/fakesite.py`) that behaves like a real one and misbehaves on purpose: an ad before the video, a player in a cross-origin iframe, required referer, busy-server errors, HTML error pages instead of video, links that expire mid-download, AES-128, DRM, dead pages, and subtitles in pieces.
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest -m "not browser"     # fast: downloader, subtitles, app API, saved jobs (~1 min)
+python -m pytest                      # everything, including end-to-end tests in a headless browser
+```
+
+The end-to-end tests check the full flow: finding the real video behind an ad, recording clicks and replaying them on other links, alternatives, recovering from an expired link, skipping on a second run, and closing the app mid-download then resuming. They're skipped when Playwright's browser isn't installed.
+
+GitHub Actions runs the unit tests on Linux, Windows and macOS, and the end-to-end tests on Linux, for every push and pull request.
 
 ## Project layout
 
 ```text
-app.py            local web app (UI + job runner)
+app.py            local web app (UI + job runner, saved job list)
 bulk_grab.py      record clicks; run a list with parallel find/download stages
 stream_grab.py    find the main video on one page
-hls_download.py   HLS downloader: retries, resume, AES-128, speed limit
+hls_download.py   HLS downloader: retries, resume, AES-128, speed limit, subtitles
+tests/            test suite and the fake video site it runs against
 ```
 
 ## License

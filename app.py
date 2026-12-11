@@ -6,6 +6,8 @@ Stream Grabber - a local app for stream_grab.py / bulk_grab.py / hls_download.py
 
 Keep this file in the same folder as the other three scripts.
 Recorded steps are kept in ./steps, downloads go to ./downloads by default.
+The job list is saved in ./.jobs, so it survives a restart; unfinished jobs can be resumed.
+Set STREAM_GRABBER_DIR to keep steps / scripts / jobs / downloads in another folder.
 Only reachable from this computer (binds to 127.0.0.1). Python standard library only.
 """
 import json
@@ -23,10 +25,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-STEPS_DIR = os.path.join(HERE, "steps")
-GEN_DIR = os.path.join(HERE, "generators")
-JOBS_DIR = os.path.join(HERE, ".jobs")
-DEFAULT_OUT = os.path.join(HERE, "downloads")
+DATA = os.path.abspath(os.environ.get("STREAM_GRABBER_DIR") or HERE)
+STEPS_DIR = os.path.join(DATA, "steps")
+GEN_DIR = os.path.join(DATA, "generators")
+JOBS_DIR = os.path.join(DATA, ".jobs")
+DEFAULT_OUT = os.path.join(DATA, "downloads")
 PORT = int(os.environ.get("STREAM_GRABBER_PORT", "8777"))
 PY = sys.executable
 IS_WIN = os.name == "nt"
@@ -39,8 +42,12 @@ JOBS_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------------ jobs
+FINAL = ("ok", "skipped", "failed")
+KEEP_LINES = 1500  # log lines kept in a saved job
+
+
 class Job:
-    def __init__(self, kind, title, cmd, meta=None, jid=None):
+    def __init__(self, kind, title, cmd, meta=None, jid=None, start=True):
         self.id = jid or uuid.uuid4().hex[:8]
         self.kind, self.title, self.cmd = kind, title, cmd
         self.meta = meta or {}
@@ -56,6 +63,16 @@ class Job:
                   "rate": 0, "bytes": 0, "limit": 0, "rate_t": 0}
         self.lmap = {}  # bulk: link number -> {n, url, status, detail, pct}
         self.lock = threading.Lock()
+        self.proc = None
+        self.closing = False     # the app is shutting down: end as "interrupted"
+        self.bytes_base = 0      # data downloaded by earlier runs (before a resume)
+        self.session_base = 0   # data already counted before this app session
+        self.dirty = True
+        if start:
+            self._start()
+
+    # -- running
+    def _start(self):
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                   cwd=HERE, env=env)
@@ -63,7 +80,13 @@ class Job:
             kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000  # no console
         else:
             kw["start_new_session"] = True
-        self.proc = subprocess.Popen(cmd, **kw)
+        try:
+            self.proc = subprocess.Popen(self.cmd, **kw)
+        except OSError as e:
+            with self.lock:
+                self.status, self.ended, self.dirty = "failed", time.time(), True
+                self.p["error"] = f"could not start: {e}"
+            raise ValueError(f"Could not start the job: {e}")
         threading.Thread(target=self._read, daemon=True).start()
 
     @property
@@ -100,14 +123,20 @@ class Job:
             self.waiting = False
             self.ended = time.time()
             self.p["rate"] = 0
-            self.status = "stopped" if self.stopped else ("done" if rc == 0 else "failed")
-            for l in self.lmap.values():  # anything still in progress didn't finish
-                if l["status"] not in ("ok", "skipped", "failed"):
-                    l["status"], l["detail"] = "stopped", "not finished"
+            self.status = ("interrupted" if self.closing else "stopped" if self.stopped
+                           else "done" if rc == 0 else "failed")
+            self._unfinished_links()
+            self.dirty = True
         try:
             os.remove(self.ctl_path)
         except OSError:
             pass
+        self.save()
+
+    def _unfinished_links(self):
+        for l in self.lmap.values():  # anything still in progress didn't finish
+            if l["status"] not in FINAL:
+                l["status"], l["detail"], l["pct"] = "stopped", "not finished", None
 
     def _add(self, text, progress):
         with self.lock:
@@ -117,6 +146,7 @@ class Job:
                 except Exception:
                     pass
                 return
+            self.dirty = True
             if self.last_was_progress and self.lines:
                 self.lines[-1] = text
             else:
@@ -129,14 +159,18 @@ class Job:
     def _event(self, e):
         p, ev = self.p, e.get("ev")
         if ev == "rate":
-            p["rate"], p["bytes"], p["limit"], p["rate_t"] = e.get("bps", 0), e.get("total", 0), e.get("limit", 0), time.time()
+            p["rate"], p["limit"], p["rate_t"] = e.get("bps", 0), e.get("limit", 0), time.time()
+            p["bytes"] = self.bytes_base + e.get("total", 0)
         elif ev == "start":
             p["total"] = e.get("total")
             p["conf"] = {k: e.get(k) for k in ("pages", "parallel", "threads")}
             p["limit"] = e.get("limit", 0)
         elif ev == "link":
             l = self.lmap.setdefault(e["n"], {"n": e["n"], "url": e.get("url", ""), "status": "", "detail": "", "pct": None})
-            l["status"], l["detail"] = e.get("status", ""), e.get("detail", "")
+            if e.get("status") == "skipped" and l["status"] == "ok":
+                pass  # resumed job: it was downloaded by an earlier run, keep it as done
+            else:
+                l["status"], l["detail"] = e.get("status", ""), e.get("detail", "")
             for k in ("line", "src", "nsrc", "cur"):
                 if k in e:
                     l[k] = e[k]
@@ -211,7 +245,91 @@ class Job:
             except Exception:
                 pass
 
+    # -- resume
+    def resume_problem(self):
+        """Why this job can't be resumed, or None if it can."""
+        if self.kind not in ("single", "bulk"):
+            return "only downloads can be resumed"
+        if self.status not in ("stopped", "failed", "interrupted"):
+            return "the job is " + self.status
+        if self.kind == "bulk":
+            i = self.cmd.index("run")
+            if not os.path.exists(self.cmd[i + 1]):
+                return "its saved link list is gone"
+            if not os.path.exists(self.cmd[i + 2]):
+                return f"the recorded steps '{os.path.basename(self.cmd[i + 2])[:-5]}' were deleted"
+        return None
+
+    def resume(self):
+        with self.lock:
+            problem = self.resume_problem()
+            if problem:
+                raise ValueError("Can't resume: " + problem)
+            # never re-download what an earlier run already finished
+            self.cmd = [c for c in self.cmd if c != "--redownload"]
+            self.bytes_base = self.p["bytes"]
+            self.lines.append(f"──── resumed at {time.strftime('%H:%M:%S')} ────")
+            self.last_was_progress = False
+            self.status, self.stopped, self.closing, self.waiting = "running", False, False, False
+            self.ended = None
+            self.p.update(error="", summary="", note="", rate=0, rate_t=0)
+            if self.kind == "single":
+                self.p.update(pct=None, streams=0)
+            self.dirty = True
+        self._start()
+
+    # -- saving
+    @property
+    def save_path(self):
+        return os.path.join(JOBS_DIR, self.id + ".job.json")
+
+    def to_dict(self):
+        with self.lock:
+            return {"v": 1, "id": self.id, "kind": self.kind, "title": self.title, "cmd": self.cmd,
+                    "meta": self.meta, "status": self.status, "started": self.started, "ended": self.ended,
+                    "p": self.p, "lmap": list(self.lmap.values()), "lines": self.lines[-KEEP_LINES:],
+                    "bytes_base": self.bytes_base}
+
+    def save(self):
+        if self.kind == "setup":
+            return
+        try:
+            d = self.to_dict()
+            self.dirty = False
+            tmp = self.save_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False)
+            os.replace(tmp, self.save_path)
+        except Exception as e:  # a full disk must not break the app
+            print(f"(couldn't save job {self.id}: {e})")
+
+    @classmethod
+    def restore(cls, d):
+        j = cls(d["kind"], d["title"], d["cmd"], d.get("meta"), d["id"], start=False)
+        j.started, j.ended = d.get("started") or time.time(), d.get("ended")
+        j.p.update(d.get("p") or {})
+        j.p.update(rate=0, rate_t=0)
+        j.lmap = {l["n"]: l for l in d.get("lmap") or []}
+        j.lines = list(d.get("lines") or [])
+        j.bytes_base = d.get("bytes_base", 0)
+        j.session_base = j.p.get("bytes", 0)
+        j.status = d.get("status", "failed")
+        if j.status == "running":  # the app was closed while it ran
+            j.status = "interrupted"
+            j.ended = j.ended or time.time()
+            j._unfinished_links()
+        j.dirty = False
+        return j
+
+    def delete_files(self):
+        for path in (self.save_path, self.ctl_path, os.path.join(JOBS_DIR, self.id + ".txt")):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
     def summary(self):
+        problem = None if self.status == "running" else self.resume_problem()
         with self.lock:
             p = json.loads(json.dumps(self.p))
             p["links"] = [dict(v) for _, v in sorted(self.lmap.items())]
@@ -219,7 +337,8 @@ class Job:
             p["rate"] = self.p["rate"] if fresh else 0
             return {"id": self.id, "kind": self.kind, "title": self.title, "status": self.status,
                     "waiting": self.waiting, "started": self.started, "ended": self.ended,
-                    "progress": p, "meta": self.meta}
+                    "progress": p, "meta": self.meta, "resumable": problem is None and self.status != "running",
+                    "session_bytes": max(0, self.p["bytes"] - self.session_base)}
 
 
 def start_job(kind, title, cmd, meta=None, jid=None):
@@ -227,6 +346,42 @@ def start_job(kind, title, cmd, meta=None, jid=None):
     with JOBS_LOCK:
         JOBS[j.id] = j
     return j
+
+
+def load_jobs():
+    """Bring back the job list saved by earlier runs of the app."""
+    for f in os.listdir(JOBS_DIR):
+        if not f.endswith(".job.json"):
+            continue
+        try:
+            with open(os.path.join(JOBS_DIR, f), encoding="utf-8") as fh:
+                j = Job.restore(json.load(fh))
+            JOBS[j.id] = j
+            if j.status == "interrupted":
+                j.save()
+        except Exception as e:
+            print(f"(skipped an unreadable saved job {f}: {e})")
+
+
+def job_saver():
+    while True:
+        time.sleep(2)
+        with JOBS_LOCK:
+            jobs = [j for j in JOBS.values() if j.dirty]
+        for j in jobs:
+            j.save()
+
+
+def shutdown_jobs():
+    """App is closing: stop running jobs and remember them as interrupted (resumable)."""
+    for j in list(JOBS.values()):
+        if j.status == "running":
+            j.closing = True
+            with j.lock:
+                j.status, j.ended = "interrupted", time.time()
+                j._unfinished_links()
+            j.save()
+            j.stop()
 
 
 # ------------------------------------------------------------------ network meter
@@ -326,10 +481,13 @@ def list_files(folder):
     if not os.path.isdir(folder):
         return []
     out = []
-    for f in os.listdir(folder):
+    names = os.listdir(folder)
+    for f in names:
         fp = os.path.join(folder, f)
         if os.path.isfile(fp) and f.lower().endswith((".mp4", ".ts", ".mkv")):
-            out.append({"name": f, "size": os.path.getsize(fp), "mtime": os.path.getmtime(fp)})
+            stem = os.path.splitext(f)[0] + "."
+            subs = sum(1 for g in names if g.startswith(stem) and g.lower().endswith((".srt", ".vtt")))
+            out.append({"name": f, "size": os.path.getsize(fp), "mtime": os.path.getmtime(fp), "subs": subs})
     out.sort(key=lambda x: -x["mtime"])
     return out[:200]
 
@@ -392,6 +550,16 @@ def grab_flags(d):
         f += ["--match", d["match"]]
     if d.get("min_length") not in (None, ""):
         f += ["--min-length", str(d["min_length"])]
+    if d.get("subs") is False:
+        f.append("--no-subs")
+    langs = ",".join(re.findall(r"[A-Za-z0-9-]+", str(d.get("sub_langs") or "")))
+    if langs:
+        f += ["--sub-langs", langs]
+    if d.get("sub_format") in ("srt", "vtt"):
+        f += ["--sub-format", d["sub_format"]]
+    for key, flag in (("settle", "--settle"), ("timeout", "--timeout")):
+        if d.get(key) not in (None, ""):
+            f += [flag, str(num(d, key, 20, 1, 3600))]
     return f
 
 
@@ -459,7 +627,7 @@ class H(BaseHTTPRequestHandler):
             jobs.sort(key=lambda j: -j["started"])
             out = q.get("out", [DEFAULT_OUT])[0] or DEFAULT_OUT
             net = {"bps": NET["bps"], "hist": NET["hist"],
-                   "bytes": SESSION_BYTES["finished"] + sum(j["progress"]["bytes"] for j in jobs)}
+                   "bytes": SESSION_BYTES["finished"] + sum(j["session_bytes"] for j in jobs)}
             return self._send(200, {"jobs": jobs, "steps": list_steps(), "deps": deps(), "gens": list_gens(), "net": net,
                                     "files": list_files(out), "default_out": DEFAULT_OUT})
         m = re.match(r"^/api/jobs/(\w+)/log$", u.path)
@@ -514,8 +682,9 @@ class H(BaseHTTPRequestHandler):
             with JOBS_LOCK:
                 j = JOBS.get(m.group(1))
                 if j and j.status != "running":
-                    SESSION_BYTES["finished"] += j.p["bytes"]
+                    SESSION_BYTES["finished"] += max(0, j.p["bytes"] - j.session_base)
                     del JOBS[j.id]
+                    j.delete_files()
             return self._send(200, {"ok": True})
         self._send(404, {"error": "not found"})
 
@@ -568,7 +737,8 @@ class H(BaseHTTPRequestHandler):
             sp = steps_path(d.get("steps") or "")
             if not os.path.exists(sp):
                 raise ValueError("Choose a recorded steps file")
-            lf = os.path.join(JOBS_DIR, uuid.uuid4().hex[:8] + ".txt")
+            jid = uuid.uuid4().hex[:8]
+            lf = os.path.join(JOBS_DIR, jid + ".txt")  # kept with the job, so it can be resumed
             with open(lf, "w", encoding="utf-8") as f:
                 f.write("\n".join(links) + "\n")
             out_dir = d.get("out") or DEFAULT_OUT
@@ -583,7 +753,6 @@ class H(BaseHTTPRequestHandler):
             for key, flag in (("step_wait", "--step-wait"), ("speed", "--speed"), ("retries", "--retries")):
                 if d.get(key) not in (None, ""):
                     cmd += [flag, str(d[key])]
-            jid = uuid.uuid4().hex[:8]
             cmd += speed_flags(d, jid)
             cmd += ["--pages", str(num(d, "pages", 2, 1, 10)), "--parallel", str(num(d, "parallel", 2, 1, 20))]
             req = {k: v for k, v in d.items() if k != "links"}
@@ -626,6 +795,22 @@ class H(BaseHTTPRequestHandler):
                 raise ValueError("That job isn't running")
             j.set_limit(num(d, "mbps", 0, 0, 100000, float))
             return self._send(200, {"ok": True})
+
+        m = re.match(r"^/api/jobs/(\w+)/resume$", path)
+        if m:
+            j = JOBS.get(m.group(1))
+            if not j:
+                return self._send(404, {"error": "no job"})
+            j.resume()
+            return self._send(200, {"id": j.id})
+
+        if path == "/api/resume-all":
+            done = []
+            for j in sorted(JOBS.values(), key=lambda x: x.started):
+                if j.status == "interrupted" and j.resume_problem() is None:
+                    j.resume()
+                    done.append(j.id)
+            return self._send(200, {"ids": done})
 
         m = re.match(r"^/api/jobs/(\w+)/(enter|stop)$", path)
         if m:
@@ -708,7 +893,9 @@ details{margin-top:12px}summary{cursor:pointer;color:var(--dim);font-size:13px}
 .job .t{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .job .s{font-size:12px;color:var(--dim)}
 .badge{font-size:11.5px;padding:2px 8px;border-radius:99px;align-self:start;background:var(--panel2)}
-.b-running{color:#7cc4ff}.b-done{color:var(--acc)}.b-failed{color:var(--bad)}.b-stopped{color:var(--dim)}.b-wait{color:var(--warn)}
+.b-running{color:#7cc4ff}.b-done{color:var(--acc)}.b-failed{color:var(--bad)}.b-stopped{color:var(--dim)}.b-wait,.b-interrupted{color:var(--warn)}
+.jnote{display:none;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--line);background:#2a2414;color:#f3d9a0;font-size:13px}
+.jnote span{flex:1}
 .bar{height:6px;background:var(--panel2);border-radius:9px;overflow:hidden;grid-column:1/-1}
 .bar>i{display:block;height:100%;background:var(--acc);transition:width .4s}
 .empty{padding:22px 16px;color:var(--dim);text-align:center}
@@ -843,15 +1030,20 @@ font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre;color:#c9cfdb}
    <details><summary>Settings</summary>
     <label>Download folder</label><input id="g-out">
     <label class="check"><input type="checkbox" id="g-chrome"> Use my installed Google Chrome instead of the bundled browser</label>
+    <label class="check"><input type="checkbox" id="g-subs" checked> Save subtitles when the video has them</label>
+    <div class="row"><div><label>Subtitle languages</label><input id="g-sublangs" placeholder="all — or e.g. en,tr"></div>
+    <div><label>Subtitle format</label><select id="g-subfmt"><option value="srt">.srt (works everywhere)</option><option value="vtt">.vtt</option></select></div></div>
+    <p class="hint">Subtitles are saved next to the video as <i>name.language.srt</i>, which players like VLC pick up by themselves.</p>
    </details></div>
  </div>
 </div>
 
 <div class="right">
  <div class="card"><div class="sec-h"><h2>Jobs</h2><button id="clearJobs">Clear finished</button></div>
+  <div class="jnote" id="jnote"><span id="jnoteT"></span><button class="primary small" id="resumeAll">Resume all</button></div>
   <div class="jobs" id="jobs"></div></div>
  <div class="card" id="detailCard" style="display:none"><div class="sec-h"><h2 id="d-title"></h2>
-  <div><button id="d-stop" class="danger">Stop</button></div></div><div class="detail" id="detail"></div></div>
+  <div><button id="d-resume" class="primary small">Resume</button> <button id="d-stop" class="danger">Stop</button></div></div><div class="detail" id="detail"></div></div>
  <div class="card"><div class="sec-h"><h2>Downloads</h2><button id="openF">Open folder</button></div>
   <div class="files" id="files"></div></div>
 </div>
@@ -893,11 +1085,14 @@ countLinks();
 let selJob=null, logHave=0, state=null;
 function go(btn,err,path,body){$(err).textContent='';$(btn).disabled=true;
  api(path,body).then(r=>{selectJob(r.id);refresh()}).catch(e=>$(err).textContent=e.message==='Failed to fetch'?'Can’t reach the app – is it still running?':e.message).finally(()=>$(btn).disabled=false)}
-$('#s-go').onclick=()=>go('#s-go','#s-err','/api/single',{url:$('#s-url').value,name:$('#s-name').value,quality:$('#s-q').value,
+const subOpts=()=>({subs:$('#g-subs').checked,sub_langs:$('#g-sublangs').value,sub_format:$('#g-subfmt').value});
+for(const[id,k,d]of[['#g-subs','subs',true],['#g-sublangs','sublangs',''],['#g-subfmt','subfmt','srt']]){const el=$(id),pr=el.type==='checkbox'?'checked':'value';
+ el[pr]=store.get(k,d);el.addEventListener('change',()=>store.set(k,el[pr]))}
+$('#s-go').onclick=()=>go('#s-go','#s-err','/api/single',{...subOpts(),url:$('#s-url').value,name:$('#s-name').value,quality:$('#s-q').value,
  show:$('#s-show').checked,match:$('#s-match').value,min_length:$('#s-min').value,chrome:$('#g-chrome').checked,out:outDir(),
  threads:$('#s-threads').value,limit:$('#s-limit').value});
 $('#r-go').onclick=()=>go('#r-go','#r-err','/api/record',{url:$('#r-url').value,name:$('#r-name').value,chrome:$('#g-chrome').checked});
-$('#b-go').onclick=()=>go('#b-go','#b-err','/api/bulk',{links:$('#b-links').value,steps:$('#b-steps').value,quality:$('#b-q').value,
+$('#b-go').onclick=()=>go('#b-go','#b-err','/api/bulk',{...subOpts(),links:$('#b-links').value,steps:$('#b-steps').value,quality:$('#b-q').value,
  show:$('#b-show').checked,match:$('#b-match').value,min_length:$('#b-min').value,step_wait:$('#b-wait').value,
  speed:$('#b-speed').value,retries:$('#b-retries').value,redownload:$('#b-redl').checked,chrome:$('#g-chrome').checked,out:outDir(),
  pages:$('#b-pages').value,parallel:$('#b-par').value,threads:$('#b-threads').value,limit:$('#b-limit').value,auto_steps:$('#b-auto').checked});
@@ -910,6 +1105,9 @@ $('#openF').onclick=()=>act(()=>api('/api/open',{out:outDir()}));
 $('#clearJobs').onclick=async()=>{for(const j of state.jobs)if(j.status!=='running')await api('/api/jobs/'+j.id,null,'DELETE');
  if(selJob&&!state.jobs.find(j=>j.id===selJob&&j.status==='running'))selectJob(null);refresh()};
 $('#d-stop').onclick=()=>selJob&&act(()=>api(`/api/jobs/${selJob}/stop`,{}));
+$('#d-resume').onclick=()=>selJob&&act(async()=>{await api(`/api/jobs/${selJob}/resume`,{});selectJob(selJob);refresh()});
+$('#resumeAll').onclick=()=>act(async()=>{const r=await api('/api/resume-all',{});if(r.ids.length)selectJob(r.ids[0]);
+ toast(`Resumed ${r.ids.length} job${r.ids.length===1?'':'s'}`,true);refresh()});
 
 function selectJob(id){selJob=id;logHave=0;$('#detailCard').style.display=id?'':'none';renderDetail(true)}
 const kindName={single:'One video',record:'Recording',bulk:'Bulk',setup:'Setup'};
@@ -917,7 +1115,7 @@ function statusOf(j){return j.waiting?['wait','waiting for you']:[j.status,j.sta
 const short=u=>u.replace(/^https?:\/\//,'');
 const mbps=b=>{const m=b*8/1e6;return m>=100?m.toFixed(0)+' Mbps':m>=1?m.toFixed(1)+' Mbps':Math.round(b*8/1e3)+' kbps'};
 const bytes=b=>b>1e9?(b/1e9).toFixed(2)+' GB':(b/1e6).toFixed(1)+' MB';
-const FIN=['ok','skipped','failed','stopped'];
+const FIN=['ok','skipped','failed'];  // 'stopped' = not finished
 function bulkCounts(p){const L=p.links,c=k=>L.filter(x=>x.status===k).length;
  return{total:p.total||L.length,fin:L.filter(x=>FIN.includes(x.status)).length,ok:c('ok'),skipped:c('skipped'),failed:c('failed'),
   opening:c('opening'),downloading:c('downloading'),waiting:c('waiting'),queued:c('queued'),retrying:c('retrying')}}
@@ -926,6 +1124,8 @@ function pct(j){const p=j.progress;if(j.kind==='bulk'){const L=p.links,N=p.total
  return p.pct!=null?p.pct:null}
 
 function renderJobs(){const box=$('#jobs');box.replaceChildren();
+ const intr=state.jobs.filter(j=>j.status==='interrupted'&&j.resumable);$('#jnote').style.display=intr.length?'flex':'none';
+ $('#jnoteT').textContent=`${intr.length} job${intr.length===1?' was':'s were'} interrupted when the app closed. Resuming keeps what's already downloaded.`;
  if(!state.jobs.length){box.append(h('div',{class:'empty'},'No jobs yet. Start one on the left.'));return}
  for(const j of state.jobs){const[cls,txt]=statusOf(j);const pc=pct(j);
   let sub=kindName[j.kind]+' · '+ago(j.started);
@@ -941,7 +1141,7 @@ function renderJobs(){const box=$('#jobs');box.replaceChildren();
 let detailSig='';
 function renderDetail(force){const j=state?.jobs.find(x=>x.id===selJob);if(!j)return
  const sig=JSON.stringify(j)+Math.floor(Date.now()/5000);if(!force&&sig===detailSig&&$('#dtop'))return;detailSig=sig;
- $('#d-title').textContent=j.title;$('#d-stop').style.display=j.status==='running'?'':'none';
+ $('#d-title').textContent=j.title;$('#d-stop').style.display=j.status==='running'?'':'none';$('#d-resume').style.display=j.resumable?'':'none';
  const d=$('#detail');let log=d.querySelector('.log');
  if(force||!log){d.replaceChildren(h('div',{id:'dctl'}),h('div',{id:'dtop'}),h('div',{class:'log'}));log=d.querySelector('.log')}
  const ctl=$('#dctl'),dlj=j.kind==='bulk'||j.kind==='single';
@@ -977,7 +1177,7 @@ function renderDetail(force){const j=state?.jobs.find(x=>x.id===selJob);if(!j)re
     const r=await api('/api/bulk',req);selectJob(r.id);refresh()})},`Retry ${failed.length} failed`),
    h('button',{class:'small',onclick:()=>{navigator.clipboard?.writeText(failed.map(x=>x.line||x.url).join('\n'));toast('Failed links copied',true)}},'Copy failed links'),
    h('button',{class:'small',onclick:()=>{$('#b-links').value=failed.map(x=>x.line||x.url).join('\n');store.set('links',$('#b-links').value);countLinks();$$('.tab').find(t=>t.dataset.t==='bulk').click()}},'Put failed in Bulk tab')))}
-  const label={ok:'done',failed:'failed',skipped:'skipped',queued:'queued',opening:'opening page',waiting:'waiting',downloading:'downloading',retrying:'retrying',stopped:'stopped'};
+  const label={ok:'done',failed:'failed',skipped:'skipped',queued:'queued',opening:'opening page',waiting:'waiting',downloading:'downloading',retrying:'retrying',stopped:'not finished'};
   const order={downloading:0,opening:1,retrying:2,waiting:3,queued:5,failed:4,ok:6,skipped:7,stopped:8};
   const rows=p.links.slice().sort((a,b)=>(order[a.status]??9)-(order[b.status]??9)||a.n-b.n);
   top.append(h('div',{class:'ltable'},h('table',{},h('tr',{},h('th',{},'#'),h('th',{},'Link'),h('th',{},'Status'),h('th',{},'Details')),
@@ -987,6 +1187,7 @@ function renderDetail(force){const j=state?.jobs.find(x=>x.id===selJob);if(!j)re
      x.nsrc>1?h('span',{class:'pctc',title:x.line},x.status==='failed'?`${x.nsrc} sources tried`:x.src>1?`via alt ${x.src-1}`:`+${x.nsrc-1} alt`):null),
     h('td',{class:'dt'},x.detail))))))}
  if(j.kind==='record'&&p.steps.length)top.append(h('ul',{class:'steps-live'},p.steps.map((s,i)=>h('li',{},`${i+1}. ${s.text||'(no text)'} `,h('span',{},`in ${s.where} · after ${s.delay}s`)))));
+ if(j.status==='interrupted')top.append(h('div',{class:'notebox'},'The app was closed while this job ran. Resume continues it: finished videos are kept, and half-done ones continue from their saved pieces.'+(j.kind==='single'&&j.meta.show?' You’ll need to click through the page again.':'')));
  if(j.kind==='record'&&j.status==='done')top.append(h('p',{class:'hint',style:'margin:0 0 12px'},'Saved. Use it in the Bulk tab, or review it in Steps.'))}
 
 function helpFor(e){e=e.toLowerCase();
@@ -1001,7 +1202,7 @@ function helpFor(e){e=e.toLowerCase();
 async function pollLog(){if(!selJob)return;try{const r=await api(`/api/jobs/${selJob}/log?have=${logHave}`);
  const log=$('#detail .log');if(!log)return;const stick=log.scrollTop+log.clientHeight>=log.scrollHeight-30;
  while(log.childElementCount>r.start)log.lastChild.remove();
- for(const t of r.lines){const u=t.trim().replace(/^\[\d+\/\d+\]\s*/,'');const cls=/^(ERROR|Traceback|RESULT failed)|Error:/.test(u)?'e':/^(Done:|Finished|RESULT ok|Chosen)/.test(u)?'g':/^(>>|RETRY|RESULT skipped|Warning|Resuming|Retrying)|NOT FOUND|ad\?|conversion failed|not found;/i.test(u)?'y':'';
+ for(const t of r.lines){const u=t.trim().replace(/^\[\d+\/\d+\]\s*/,'');const cls=/^(ERROR|Traceback|RESULT failed)|Error:/.test(u)?'e':/^(Done:|Finished|RESULT ok|Chosen|Subtitles saved)/.test(u)?'g':/^(>>|RETRY|RESULT skipped|Warning|Resuming|Retrying)|NOT FOUND|ad\?|conversion failed|not found;/i.test(u)?'y':'';
   log.append(h('div',{class:cls},t||' '))}
  logHave=r.total;if(stick)log.scrollTop=log.scrollHeight}catch(e){}}
 
@@ -1030,7 +1231,7 @@ async function editSteps(name){editing=name;stepsSig='';renderSteps();const d=aw
 let filesSig='';
 function renderFiles(){const sig=JSON.stringify(state.files);if(sig===filesSig)return;filesSig=sig;const box=$('#files');box.replaceChildren();
  if(!state.files.length){box.append(h('div',{class:'empty'},'Nothing downloaded yet.'));return}
- for(const f of state.files)box.append(h('div',{class:'file'},h('div',{},f.name),h('span',{},fmtSize(f.size)+' · '+ago(f.mtime))))}
+ for(const f of state.files)box.append(h('div',{class:'file'},h('div',{},f.name),h('span',{},fmtSize(f.size)+(f.subs?` · ${f.subs} subtitle${f.subs>1?'s':''}`:'')+' · '+ago(f.mtime))))}
 
 function renderMeter(){const n=state.net||{bps:0,hist:[],bytes:0};$('#rate').textContent='↓ '+mbps(n.bps);
  $('#tot').textContent=bytes(n.bytes)+' this session';const c=$('#spark'),g=c.getContext('2d'),H=n.hist,W=c.width,Ht=c.height;
@@ -1171,6 +1372,10 @@ refresh();setInterval(refresh,1200);setInterval(pollLog,700);
 </script></body></html>"""
 
 
+def _on_term(*_):
+    raise KeyboardInterrupt
+
+
 def main():
     url = f"http://127.0.0.1:{PORT}"
     try:
@@ -1180,7 +1385,14 @@ def main():
         print("(To use another port: set STREAM_GRABBER_PORT=8778 and start again.)")
         webbrowser.open(url)
         return
+    load_jobs()
+    threading.Thread(target=job_saver, daemon=True).start()
+    if not IS_WIN:  # treat "kill" like Ctrl+C so running jobs are saved as resumable
+        signal.signal(signal.SIGTERM, _on_term)
     print(f"Stream Grabber running at {url}  (Ctrl+C to quit)")
+    waiting = sum(1 for j in JOBS.values() if j.status == "interrupted")
+    if waiting:
+        print(f"{waiting} unfinished job(s) from last time can be resumed in the app.")
     if not os.environ.get("STREAM_GRABBER_NO_BROWSER"):
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:
@@ -1188,9 +1400,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        for j in list(JOBS.values()):
-            if j.status == "running":
-                j.stop()
+        shutdown_jobs()
 
 
 if __name__ == "__main__":

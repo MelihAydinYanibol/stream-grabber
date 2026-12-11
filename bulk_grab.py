@@ -32,6 +32,8 @@ Setup (once):  pip install playwright cryptography
      --threads 8       connections per video
      --limit 50        total speed limit in Mbps for the whole run (0 = no limit)
      --redownload      also download links that were already downloaded before
+     --no-subs         don't save subtitles (saved by default when there are any)
+     --sub-langs en,tr only these subtitle languages; --sub-format vtt for .vtt files
 
 Links already downloaded (listed in downloads/done.json) are skipped, so you can
 safely run the same list again. Failed links go to downloads/failed.txt with the
@@ -240,7 +242,7 @@ def _pos(loc, step):
 
 def run_one(p, url, steps, a, say=print):
     """Open the page, repeat the recorded clicks, collect every stream requested."""
-    found = {}
+    found, subs = {}, []
     launch = {"headless": not a.show}
     if a.chrome:
         launch["channel"] = "chrome"
@@ -261,6 +263,8 @@ def run_one(p, url, steps, a, say=print):
                 h = req.headers
             found[u] = {"headers": h, "frame": req.frame.url if req.frame else "", "t": time.time()}
             say(f"stream seen: {u[:90]}")
+        elif sg.is_sub_url(u) and u not in subs:
+            subs.append(u)
     ctx.on("request", on_request)
 
     title, cookies = "", []
@@ -315,7 +319,7 @@ def run_one(p, url, steps, a, say=print):
             browser.close()
         except Exception:
             pass
-    return found, cookies, title, notes
+    return found, cookies, title, notes, subs
 
 
 def choose(found, cookies, a):
@@ -383,6 +387,7 @@ class Link:
         self.attempt = 0                  # finished rounds over all sources
         self.base_name = None
         self.cand = None
+        self.subs = []
         self.done = 0
         self.total = 0
 
@@ -567,8 +572,8 @@ def run(a):
                         status(link, "opening", f"finding the video (round {link.attempt + 1}{extra})")
                         say(link, f"opening {link.url}" + (f"  [steps: {sname}]" if site_steps else ""))
                         try:
-                            found, cookies, title, notes = run_one(p, link.url, steps, a,
-                                                                   lambda m: say(link, m))
+                            found, cookies, title, notes, subs = run_one(p, link.url, steps, a,
+                                                                         lambda m: say(link, m))
                         except PageGone as e:
                             failed_try(link, str(e), retryable=False)
                             continue
@@ -590,6 +595,7 @@ def run(a):
                         if link.base_name is None:  # same name on retries -> downloads resume
                             link.base_name = f"{link.n:03d} - {safe_name(title, f'video_{link.n:03d}')}"
                         link.cand = c
+                        link.subs = subs
                         say(link, f"found {sg.fmt(c['dur'])} video, waiting for a download slot")
                         status(link, "waiting", f"{sg.fmt(c['dur'])} video found")
                         download_q.put(link)
@@ -625,7 +631,8 @@ def run(a):
                     link.done, link.total = d, t
                 try:
                     saved = hd.download(c["url"], out, headers, a.quality, a.threads, retries=6, bw=bw,
-                                        log=lambda m, link=link: say(link, m), progress=prog, cancel=stop)
+                                        log=lambda m, link=link: say(link, m), progress=prog, cancel=stop,
+                                        page_subs=link.subs, **hd.sub_kwargs(a))
                     finish(link, "ok", saved)
                 except hd.Cancelled:
                     pass
@@ -732,6 +739,7 @@ def main():
     u.add_argument("--limit", type=float, default=0, help="total speed limit in Mbps (0 = none)")
     u.add_argument("--control", help="JSON file with {\"limit_mbps\": X}, re-read every second")
     u.add_argument("--redownload", action="store_true", help="download again even if already done")
+    hd.add_sub_args(u)
     a = ap.parse_args()
     if a.cmd == "record":
         record(a.url, a.steps, a.chrome)
