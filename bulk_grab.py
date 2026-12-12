@@ -33,6 +33,14 @@ Setup (once):  pip install playwright cryptography
      --threads 8       connections per video
      --limit 50        total speed limit in Mbps for the whole run (0 = no limit)
      --redownload      also download links that were already downloaded before
+     --no-polite       turn off polite mode (on by default; see below)
+     --pause 8-25      polite mode: random pause between pages on the same site
+
+Polite mode (on by default) keeps the run gentle on the site: one page and one
+video at a time, at most 4 connections and 30 Mbps, one retry round, a pause
+between pages on the same site, and a 10-minute pause if the site refuses pages
+or several fail in a row (the run stops if that keeps happening). It only lowers
+your settings. Use --no-polite to run exactly as configured.
      --no-subs         don't save subtitles (saved by default when there are any)
      --sub-langs en,tr only these subtitle languages; --sub-format vtt for .vtt files
 
@@ -45,6 +53,7 @@ import argparse
 import json
 import os
 import queue
+import random
 import re
 import sys
 import threading
@@ -274,8 +283,10 @@ def run_one(p, url, steps, a, say=print):
                     notes.append(f"page returned HTTP {resp.status}")
                     if resp.status in (404, 410):
                         raise PageGone(f"page not found (HTTP {resp.status})")
+                    if resp.status in PUSHBACK_STATUSES:
+                        raise SitePushback(f"the site refused the page (HTTP {resp.status})")
                 break
-            except PageGone:
+            except (PageGone, SitePushback):
                 raise
             except Exception as e:
                 if attempt == 2:
@@ -345,6 +356,103 @@ class Fatal(Exception):
 
 class PageGone(Exception):
     pass
+
+
+class SitePushback(Exception):
+    """The site answered a page visit with 'too many requests' / 'forbidden'."""
+
+
+# ------------------------------------------------------------------ polite mode
+POLITE_CAPS = {"pages": 1, "parallel": 1, "threads": 4, "retries": 1}
+POLITE_LIMIT_MBPS = 30
+PUSHBACK_STATUSES = (403, 429, 503)
+
+
+def apply_polite(a):
+    """Polite mode: lower the settings to gentle values (never raises them).
+    Returns a list of what was changed, for the log."""
+    if not getattr(a, "polite", False):
+        return []
+    changes = []
+    for key, cap in POLITE_CAPS.items():
+        if getattr(a, key) > cap:
+            changes.append(f"{key} {getattr(a, key)} -> {cap}")
+            setattr(a, key, cap)
+    if not a.limit or a.limit > POLITE_LIMIT_MBPS:
+        changes.append(f"speed limit {f'{a.limit:g} Mbps' if a.limit else 'none'} -> {POLITE_LIMIT_MBPS} Mbps")
+        a.limit = POLITE_LIMIT_MBPS
+    return changes
+
+
+def parse_pause(text):
+    """'8-25' -> (8.0, 25.0); '10' -> (10.0, 10.0)."""
+    try:
+        parts = [float(x) for x in str(text).replace(" ", "").split("-", 1)]
+    except ValueError:
+        raise argparse.ArgumentTypeError("use seconds like 8-25 or 10")
+    lo, hi = (parts[0], parts[-1])
+    if lo < 0 or hi < lo or hi > 3600:
+        raise argparse.ArgumentTypeError("use seconds like 8-25 (between 0 and 3600, low before high)")
+    return lo, hi
+
+
+class Pacer:
+    """Spaces out visits to the same site and backs off when the site pushes back.
+
+    After each page visit the next visit to that site waits a random pause from
+    `pause`. If the site refuses a page (403/429/503) or `fail_streak` visits in a
+    row fail, all visits to it wait `cooldown` seconds; if that keeps happening
+    (more than `max_cooldowns` times) the run should stop.
+    """
+
+    def __init__(self, pause=(0, 0), cooldown=600, fail_streak=3, max_cooldowns=2, backoff=True,
+                 now=time.monotonic, rand=random.uniform):
+        self.pause, self.cooldown = pause, cooldown
+        self.fail_streak, self.max_cooldowns, self.backoff = fail_streak, max_cooldowns, backoff
+        self._now, self._rand = now, rand
+        self._lock = threading.Lock()
+        self._next = {}       # host -> earliest time of the next visit
+        self._streak = {}     # host -> failed visits in a row
+        self._cooldowns = {}  # host -> how many cool-downs so far
+
+    @staticmethod
+    def host(url):
+        h = urlparse(url).netloc.lower()
+        return h[4:] if h.startswith("www.") else h
+
+    def wait_needed(self, host):
+        with self._lock:
+            return max(0.0, self._next.get(host, 0.0) - self._now())
+
+    def wait_turn(self, host, stop):
+        """Block until a visit to `host` is allowed. Returns False if `stop` was set."""
+        while True:
+            w = self.wait_needed(host)
+            if w <= 0:
+                return True
+            if stop.wait(min(w, 1.0)):
+                return False
+
+    def visit_done(self, host, ok, pushback=False):
+        """Record a visit's outcome. Returns None, ('cooldown', seconds) or ('stop', None)."""
+        with self._lock:
+            now = self._now()
+            lo, hi = self.pause
+            gap = self._rand(lo, hi) if hi > 0 else 0.0
+            if ok:
+                self._streak[host] = 0
+                self._next[host] = now + gap
+                return None
+            self._streak[host] = self._streak.get(host, 0) + 1
+            if self.backoff and (pushback or self._streak[host] >= self.fail_streak):
+                self._streak[host] = 0
+                self._cooldowns[host] = self._cooldowns.get(host, 0) + 1
+                if self._cooldowns[host] > self.max_cooldowns:
+                    return ("stop", None)
+                self._next[host] = now + self.cooldown
+                return ("cooldown", self.cooldown)
+            self._next[host] = now + gap
+            return None
 
 
 def parse_line(line):
@@ -447,6 +555,8 @@ def run(a):
         sg.fail(f"can't create the download folder: {e}", 5)
 
     N = len(urls)
+    polite_changes = apply_polite(a)
+    pacer = Pacer(pause=a.pause if a.polite else (0, 0), cooldown=a.cooldown, backoff=a.polite)
     pages_at_once = max(1, a.pages)
     videos_at_once = max(1, a.parallel)
     bw = hd.Bandwidth(hd.Bandwidth.mbps_to_bytes(a.limit))
@@ -561,6 +671,25 @@ def run(a):
                             return
                     handed_over = False
                     try:
+                        host = pacer.host(link.url)
+                        wait = pacer.wait_needed(host)
+                        if wait >= 1:
+                            status(link, "waiting", f"pause {wait:.0f}s before opening (polite mode)")
+                            say(link, f"waiting {wait:.0f}s before opening the next page on {host}")
+                        if not pacer.wait_turn(host, stop):
+                            failed_try(link, "stopped")
+                            continue
+
+                        def visited(ok, pushback=False, why=""):
+                            r = pacer.visit_done(host, ok, pushback)
+                            if r and r[0] == "cooldown":
+                                emit(f"Polite mode: {host} seems to be limiting you ({why}); "
+                                     f"pausing visits to it for {r[1] // 60:g} minutes")
+                            elif r and r[0] == "stop":
+                                fatal.append(f"{host} kept refusing or failing ({why}). Stopped so you "
+                                             "don't get blocked; try again later.")
+                                stop.set()
+
                         sname, steps = pick_steps(link.url, main_steps, site_steps)
                         extra = f", {link.src_label()}" if len(link.sources) > 1 else ""
                         status(link, "opening", f"finding the video (round {link.attempt + 1}{extra})")
@@ -569,12 +698,19 @@ def run(a):
                             found, cookies, title, notes, subs, durs = run_one(p, link.url, steps, a,
                                                                                lambda m: say(link, m))
                         except PageGone as e:
+                            visited(True)                  # the site answered; the link is just dead
                             failed_try(link, str(e), retryable=False)
+                            continue
+                        except SitePushback as e:
+                            visited(False, pushback=True, why=str(e))
+                            failed_try(link, str(e))
                             continue
                         except Fatal:
                             raise
                         except Exception as e:
-                            failed_try(link, str(e).splitlines()[0][:160] or e.__class__.__name__)
+                            reason = str(e).splitlines()[0][:160] or e.__class__.__name__
+                            visited(False, why=reason)
+                            failed_try(link, reason)
                             continue
                         c, seen, readable = choose(found, cookies, a, durs)
                         if not c:
@@ -585,8 +721,10 @@ def run(a):
                             else:
                                 reason = (f"only short streams (ads?) found; none over {a.min_length:.0f}s"
                                           f" (or {a.min_size:g} MB for video files)")
+                            visited(False, why=reason)
                             failed_try(link, reason)
                             continue
+                        visited(True)
                         if link.base_name is None:  # same name on retries -> downloads resume
                             link.base_name = f"{link.n:03d} - {safe_name(title, f'video_{link.n:03d}')}"
                         link.cand = c
@@ -654,6 +792,11 @@ def run(a):
     alts = sum(1 for l in links if len(l.sources) > 1)
     event(ev="start", total=N, pages=pages_at_once, parallel=videos_at_once,
           threads=a.threads, limit=round(bw.limit))
+    if a.polite:
+        emit(f"Polite mode: one page and one video at a time, {a.threads} connections, "
+             f"{a.limit:g} Mbps, {a.pause[0]:g}-{a.pause[1]:g}s pause between pages on the same site, "
+             f"{a.cooldown // 60:g}-minute pause if the site pushes back"
+             + (f" (lowered: {', '.join(polite_changes)})" if polite_changes else ""))
     emit(f"{N} links | pages at once: {pages_at_once} | videos at once: {videos_at_once} | "
          f"connections per video: {a.threads} | speed limit: "
          + (f"{a.limit:g} Mbps" if a.limit else "none")
@@ -739,6 +882,14 @@ def main():
     u.add_argument("--limit", type=float, default=0, help="total speed limit in Mbps (0 = none)")
     u.add_argument("--control", help="JSON file with {\"limit_mbps\": X}, re-read every second")
     u.add_argument("--redownload", action="store_true", help="download again even if already done")
+    u.add_argument("--polite", action=argparse.BooleanOptionalAction, default=True,
+                   help="gentle on the site (default: on): 1 page and 1 video at a time, max 4 connections, "
+                        f"max {POLITE_LIMIT_MBPS} Mbps, 1 retry round, pauses between pages, and a long "
+                        "pause if the site pushes back. --no-polite uses your settings as given")
+    u.add_argument("--pause", type=parse_pause, default=(8.0, 25.0),
+                   help="polite mode: random pause in seconds between pages on the same site (default 8-25)")
+    u.add_argument("--cooldown", type=int, default=600,
+                   help="polite mode: seconds to pause a site that pushes back (default 600)")
     hd.add_sub_args(u)
     a = ap.parse_args()
     if a.cmd == "record":

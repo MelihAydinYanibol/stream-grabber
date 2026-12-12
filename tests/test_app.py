@@ -103,6 +103,33 @@ def test_bulk_validation(app):
     assert "steps" in json.loads(e.value.read())["error"]
 
 
+def bulk_cmd(app, **body):
+    """Start a bulk job (it never gets to open a page) and return its command line."""
+    steps = os.path.join(app.data, "steps")
+    os.makedirs(steps, exist_ok=True)
+    with open(os.path.join(steps, "s.json"), "w") as f:
+        json.dump({"recorded_on": "https://site.example/1", "steps": []}, f)
+    jid = app.post("/api/bulk", dict({"links": "https://site.example/1", "steps": "s"}, **body))["id"]
+    app.post(f"/api/jobs/{jid}/stop", {})
+    app.wait(jid, lambda j: j["status"] != "running", timeout=30)
+    path = os.path.join(app.data, ".jobs", jid + ".job.json")
+    for _ in range(50):                      # saved when the job ends
+        if os.path.exists(path):
+            break
+        time.sleep(0.1)
+    with open(path) as f:
+        return json.load(f)["cmd"]
+
+
+def test_bulk_is_polite_by_default(app):
+    cmd = bulk_cmd(app)
+    assert "--polite" in cmd and cmd[cmd.index("--pause") + 1] == "8-25"
+    cmd = bulk_cmd(app, pause_min=30, pause_max=10)          # range is put in order
+    assert cmd[cmd.index("--pause") + 1] == "30-30"
+    cmd = bulk_cmd(app, polite=False)
+    assert "--no-polite" in cmd and "--pause" not in cmd
+
+
 def test_link_generator(app):
     r = app.post("/api/generate", {"code": "for i in range(3):\n    print(f'https://x/{i}')\nprint('https://x/0')\nprint('hi')"})
     assert r["links"] == ["https://x/0", "https://x/1", "https://x/2"] and r["dupes"] == 1 and r["other"] == ["hi"]

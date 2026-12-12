@@ -204,7 +204,7 @@ class Job:
         if m:
             p["error"] = m.group(1)
         if s.startswith(("Resuming:", "Retrying the missing", "MP4 conversion failed",
-                         "ffmpeg not found", "Speed limit changed")):
+                         "ffmpeg not found", "Speed limit changed", "Polite mode:")):
             p["note"] = s
         m = re.match(r"^Done: (.*)$", t)
         if m:
@@ -757,6 +757,12 @@ class H(BaseHTTPRequestHandler):
                     cmd += [flag, str(d[key])]
             cmd += speed_flags(d, jid)
             cmd += ["--pages", str(num(d, "pages", 2, 1, 10)), "--parallel", str(num(d, "parallel", 2, 1, 20))]
+            if d.get("polite", True):
+                lo = num(d, "pause_min", 8, 0, 3600, float)
+                hi = max(lo, num(d, "pause_max", 25, 0, 3600, float))
+                cmd += ["--polite", "--pause", f"{lo:g}-{hi:g}"]
+            else:
+                cmd.append("--no-polite")
             req = {k: v for k, v in d.items() if k != "links"}
             j = start_job("bulk", d.get("title") or f"{len(links)} links · {d.get('steps')}", cmd,
                           {"count": len(links), "steps": d.get("steps"), "req": req}, jid)
@@ -957,6 +963,10 @@ padding:10px 16px;border-radius:9px;display:none;max-width:80vw;z-index:9}
 font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre;color:#c9cfdb}
 .stderr{background:#1a0f0f;border-color:#5a2a2a;color:#ffb4b4;white-space:pre-wrap;margin-bottom:8px}
 .small{padding:5px 10px;font-size:12.5px}
+input:disabled{opacity:.45;cursor:not-allowed}
+.polite{background:#14271f;border:1px solid #2b6b52;border-radius:9px;padding:10px 12px;margin-top:12px}
+.polite .check{margin-top:0}.polite .hint{margin:6px 0 0}
+.polite .row label{margin-top:8px}
 .setup{background:#2a1717;border:1px solid #5a2a2a;border-radius:var(--r);padding:12px 16px;display:none}
 .setup p{margin:0 0 8px}
 </style></head><body>
@@ -1015,11 +1025,17 @@ font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre;color:#c9cfdb}
    <p class="hint">Alternatives for the same video go on the same line, separated by <b>|</b> — they're tried in order when the one before fails.</p>
    <div class="row"><div><label>Recorded steps</label><select id="b-steps"></select></div>
    <div><label>Quality</label><select id="b-q" class="qsel"></select></div></div>
+   <div class="polite">
+    <label class="check"><input type="checkbox" id="b-polite" checked> <b>Polite mode</b>&nbsp;(recommended)</label>
+    <p class="hint" id="b-polite-hint"></p>
+    <div class="row" id="b-pause-row"><div><label>Pause between pages, from (s)</label><input id="b-pmin" class="pers" type="number" value="8" min="0" max="3600"></div>
+    <div><label>to (s)</label><input id="b-pmax" class="pers" type="number" value="25" min="0" max="3600"></div></div>
+   </div>
    <div class="row"><div><label>Pages opened at once</label><input id="b-pages" class="pers" type="number" value="2" min="1" max="10" title="How many pages are opened at the same time to find the video streams"></div>
    <div><label>Videos downloading at once</label><input id="b-par" class="pers" type="number" value="2" min="1" max="20"></div></div>
    <div class="row"><div><label>Connections per video</label><input id="b-threads" class="pers" type="number" value="8" min="1" max="64"></div>
    <div><label>Speed limit, total (Mbps, 0 = none)</label><input id="b-limit" class="pers" type="number" value="0" min="0" step="any"></div></div>
-   <p class="hint">Pages are only opened a little ahead of the downloads, so found links don't expire while waiting. You can change the speed limit while it runs.</p>
+   <p class="hint" id="b-speed-hint">Pages are only opened a little ahead of the downloads, so found links don't expire while waiting. You can change the speed limit while it runs.</p>
    <label class="check"><input type="checkbox" id="b-show"> Show browser while it works</label>
    <label class="check"><input type="checkbox" class="subs-cb" checked> Download subtitles (when the videos have them)</label>
    <label class="check"><input type="checkbox" id="b-auto" checked> Use the steps recorded on each link's own site (for alternatives on other sites)</label>
@@ -1110,7 +1126,16 @@ $('#r-go').onclick=()=>go('#r-go','#r-err','/api/record',{url:$('#r-url').value,
 $('#b-go').onclick=()=>go('#b-go','#b-err','/api/bulk',{...subOpts(),links:$('#b-links').value,steps:$('#b-steps').value,quality:$('#b-q').value,
  show:$('#b-show').checked,match:$('#b-match').value,min_length:$('#b-min').value,min_size:$('#b-minsize').value,step_wait:$('#b-wait').value,
  speed:$('#b-speed').value,retries:$('#b-retries').value,redownload:$('#b-redl').checked,chrome:$('#g-chrome').checked,out:outDir(),
- pages:$('#b-pages').value,parallel:$('#b-par').value,threads:$('#b-threads').value,limit:$('#b-limit').value,auto_steps:$('#b-auto').checked});
+ pages:$('#b-pages').value,parallel:$('#b-par').value,threads:$('#b-threads').value,limit:$('#b-limit').value,auto_steps:$('#b-auto').checked,
+ polite:$('#b-polite').checked,pause_min:$('#b-pmin').value,pause_max:$('#b-pmax').value});
+// polite mode: on by default; locks the speed fields to gentle values while ticked
+function applyPolite(){const on=$('#b-polite').checked;
+ for(const id of['#b-pages','#b-par','#b-threads','#b-limit','#b-retries'])$(id).disabled=on;
+ $('#b-pause-row').style.display=on?'':'none';
+ $('#b-polite-hint').textContent=on?'One page and one video at a time, up to 4 connections and 30 Mbps, one retry round, a pause between pages on the same site, and a 10-minute break if the site starts refusing (the run stops if it keeps happening). Untick to use the settings below.'
+  :'Off: the settings below are used exactly as set. Many parallel pages and connections can get you rate-limited or blocked.';
+ $('#b-speed-hint').style.display=on?'none':''}
+$('#b-polite').checked=store.get('polite',true);$('#b-polite').onchange=e=>{store.set('polite',e.target.checked);applyPolite()};applyPolite();
 $('#b-auto').checked=store.get('auto',true);$('#b-auto').onchange=e=>store.set('auto',e.target.checked);
 // remember number settings
 $$('.pers').forEach(el=>{const v=store.get('f:'+el.id,null);if(v!=null)el.value=v;el.addEventListener('change',()=>store.set('f:'+el.id,el.value))});

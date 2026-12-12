@@ -23,7 +23,8 @@ It works the way download managers like IDM do: a real browser opens the page, t
 - **One video** — open a page, click through any steps and ads yourself, and the real video is found and saved automatically (ads are recognised by being short).
 - **Record & replay** — record your clicks once on one page, then repeat them automatically on a whole list of pages.
 - **Bulk downloads** with:
-  - parallel page opening and parallel downloads, both configurable
+  - **polite mode, on by default**: one page and one video at a time, gentle speed, pauses between pages, and backing off when a site pushes back
+  - parallel page opening and parallel downloads, both configurable (when polite mode is off)
   - several connections per video
   - a total speed limit that can be changed while it runs
   - **alternative links** for each video (`main | alt1 | alt2`) tried in order
@@ -131,7 +132,22 @@ The page-scraping templates read a page's HTML directly. Sites that build their 
 
 > The scripts run as normal Python on your computer, with your permissions — only run code you understand.
 
+## Polite mode
+
+Bulk jobs run in **polite mode** unless you turn it off. Hitting a site with many parallel page visits and connections looks like abuse, and sites respond with temporary or permanent blocks. Polite mode keeps a run's footprint small:
+
+- one page opened and one video downloading at a time
+- at most 4 connections and 30 Mbps, and one retry round per link
+- a random pause (8–25 s by default, adjustable) between page visits to the same site
+- a 10-minute pause for a site that refuses pages (HTTP 403/429/503) or fails three visits in a row — and if that keeps happening, the run stops instead of pressing on
+
+Polite mode only ever *lowers* your settings. It reduces how much you ask of a site; it does not try to disguise automated traffic. If a site still blocks you, that's its decision — wait it out or contact the site.
+
+From the command line it's on by default too; `--no-polite` turns it off, `--pause 15-40` changes the pause and `--cooldown 900` the back-off time.
+
 ## Bulk settings
+
+The first five are the values used when polite mode is **off**; with it on they're capped as described above.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -140,6 +156,7 @@ The page-scraping templates read a page's HTML directly. Sites that build their 
 | Connections per video | 8 | Pieces of one video fetched in parallel. |
 | Speed limit (Mbps) | 0 (none) | Total for the whole job. It can be changed while the job runs. |
 | Extra tries per link | 2 | Extra rounds over a line's sources; each one reopens the page for a fresh link. |
+| Pause between pages (s) | 8–25 | Polite mode only: random pause between visits to the same site. |
 | Ignore shorter than (s) | 90 | Streams shorter than this are treated as ads. |
 | Ignore video files smaller than (MB) | 20 | Only for video files whose length can't be measured: smaller ones are treated as ads. |
 | Wait for each button (s) | 15 | How long a replayed click waits for its button to appear. |
@@ -185,7 +202,9 @@ Options: `--show` (visible browser; finish with Enter or by closing the window),
 ```bash
 python bulk_grab.py record "https://first-page" steps/my-site.json
 python bulk_grab.py run links.txt steps/my-site.json --steps-dir steps -o downloads \
-    --quality 720 --pages 2 --parallel 2 --threads 8 --limit 100 --retries 2
+    --quality 720                                  # polite mode (default)
+python bulk_grab.py run links.txt steps/my-site.json -o downloads --no-polite \
+    --pages 2 --parallel 2 --threads 8 --limit 100 --retries 2
 ```
 
 Run `python <script> --help` for every option.
@@ -223,7 +242,8 @@ The app (`app.py`) is a small Python standard-library web server. It runs the sc
 | "link expired" / HTTP 403 | Grab again for a fresh link; already-downloaded pieces are kept |
 | Files are `.ts`, not `.mp4` | Install ffmpeg and put it on your PATH |
 | Port 8777 is busy | Set `STREAM_GRABBER_PORT=8778` before starting |
-| The site blocks automated browsers | Use *Show browser window* and/or your installed Chrome |
+| Blocked, "too many requests", or a "VPN / server IP" page | Keep *Polite mode* on (or slow it further with a longer pause), wait for the block to expire, or contact the site |
+| "kept refusing or failing … Stopped" | Polite mode stopped the run because the site kept pushing back. Try again later |
 | No subtitles were saved | The video may have none, or the player only loads them when you turn captions on: use *Show browser window* and switch them on |
 
 ## Tests
