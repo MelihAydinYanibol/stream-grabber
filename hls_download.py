@@ -216,7 +216,21 @@ def _pause(seconds, cancel):
 def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None, rng=None):
     """GET with retries, read in chunks (so speed limit + meter work smoothly).
     media=True rejects HTML error pages served instead of video (by their content, not the label).
-    rng=(first, last): fetch only those bytes (a Range request); the answer must be exactly that."""
+    rng=(first, last): fetch exactly those bytes. Servers may answer a range with less than was
+    asked (some cap every answer at e.g. 2 MB, as browsers expect): the rest is asked for next."""
+    if rng is None:
+        return _fetch_one(url, headers, retries, media, timeout, bw, cancel, None)
+    first, end = rng
+    parts = []
+    while first <= end:
+        data = _fetch_one(url, headers, retries, media, timeout, bw, cancel, (first, end))
+        parts.append(data)
+        first += len(data)
+    return b"".join(parts)
+
+
+def _fetch_one(url, headers, retries, media, timeout, bw, cancel, rng):
+    """One GET (with retries). With rng, returns the first 1..n bytes of the range the server sent."""
     last, status = None, None
     for attempt in range(retries):
         if cancel is not None and cancel.is_set():
@@ -259,8 +273,6 @@ def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None
                 raise FetchError("got a web page instead of video (blocked or expired)")
             if not data:
                 raise FetchError("empty response")
-            if rng is not None and len(data) != rng[1] - rng[0] + 1:
-                raise FetchError(f"got {len(data)} bytes instead of {rng[1] - rng[0] + 1}")
             return data
         except Cancelled:
             raise

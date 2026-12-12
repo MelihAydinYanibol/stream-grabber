@@ -91,6 +91,17 @@ def test_server_ignoring_the_end_of_ranges_still_works(site, file_headers, tmp_p
     assert not any("failed" in line for line in log), log
 
 
+def test_server_capping_each_answer_still_works(site, file_headers, tmp_path):
+    # answers at most 100 KB per request (a real site caps at 2 MB): the rest of a piece is asked for next
+    site.range_cap = 100_000
+    log = []
+    path = get(site, file_headers, tmp_path, threads=3, retries=1, log=log.append)
+    assert open(path, "rb").read() == site.expected_file("1")
+    assert not any("failed" in line for line in log), log
+    pieces = -(-site.file_size // PIECE)
+    assert site.file_requests("1") > pieces + 1, "pieces took several requests"
+
+
 def test_failed_pieces_are_logged_once(site, file_headers, tmp_path):
     site.expire_after["1"] = 3
     log = []

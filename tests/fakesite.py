@@ -83,6 +83,7 @@ class FakeSite:
         self.ranges = True         # False: the file server ignores Range and always sends everything
         self.file_html_once = False  # answer the first ranged request after the start with an HTML page
         self.real_files = {}       # video id -> bytes of a real video file to serve instead
+        self.range_cap = None      # bytes: answer at most this much per range request (like a 2 MB cap)
         self.ranges_open_ended = False  # answer every range with the rest of the file (ignore its end)
         self.file_needs_browser_headers = False  # refuse files unless Sec-Fetch-Dest: video (as <video> sends)
         self.counts = collections.Counter()
@@ -163,6 +164,8 @@ class FakeSite:
         b = min(int(m.group(2)) if m.group(2) and not self.ranges_open_ended else len(data) - 1, len(data) - 1)
         if a >= len(data):
             return h.send(416, "")
+        if self.range_cap:
+            b = min(b, a + self.range_cap - 1)
         h.send_response(206)
         h.send_header("Content-Type", ctype)
         h.send_header("Content-Range", f"bytes {a}-{b}/{len(data)}")
