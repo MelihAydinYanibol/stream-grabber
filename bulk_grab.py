@@ -23,6 +23,7 @@ Setup (once):  pip install playwright cryptography
      --chrome          use your installed Google Chrome
      --match vidmoly   only consider streams whose URL contains this text
      --min-length 90   ignore streams shorter than this many seconds (ads)
+     --min-size 20     video files whose length is unknown: ignore ones under this many MB
      --step-wait 15    max seconds to wait for each button to appear
      --speed 1.0       2.0 = wait half as long between clicks as you did
 
@@ -242,7 +243,7 @@ def _pos(loc, step):
 
 def run_one(p, url, steps, a, say=print):
     """Open the page, repeat the recorded clicks, collect every stream requested."""
-    found, subs = {}, []
+    found, subs, durs = {}, [], {}
     launch = {"headless": not a.show}
     if a.chrome:
         launch["channel"] = "chrome"
@@ -256,14 +257,11 @@ def run_one(p, url, steps, a, say=print):
 
     def on_request(req):
         u = req.url
-        if ".m3u8" in u.split("?")[0] and u not in found:
-            try:
-                h = req.all_headers()
-            except Exception:
-                h = req.headers
-            found[u] = {"headers": h, "frame": req.frame.url if req.frame else "", "t": time.time()}
-            say(f"stream seen: {u[:90]}")
-        elif sg.is_sub_url(u) and u not in subs:
+        kind = sg.stream_kind(req)
+        if kind and u not in found:
+            found[u] = sg.request_info(req, kind)
+            say(f"stream seen{' (video file)' if kind == 'file' else ''}: {u[:90]}")
+        elif not kind and sg.is_sub_url(u) and u not in subs:
             subs.append(u)
     ctx.on("request", on_request)
 
@@ -305,6 +303,7 @@ def run_one(p, url, steps, a, say=print):
         while time.time() - start < a.timeout:
             try:
                 sg.poke(page)
+                sg.collect_durations(ctx, durs)
                 page.wait_for_timeout(1500)
             except Exception:
                 break
@@ -319,24 +318,19 @@ def run_one(p, url, steps, a, say=print):
             browser.close()
         except Exception:
             pass
-    return found, cookies, title, notes, subs
+    return found, cookies, title, notes, subs, durs
 
 
-def choose(found, cookies, a):
+def choose(found, cookies, a, durs=None):
     if a.match:
         found = {u: v for u, v in found.items() if a.match.lower() in u.lower()}
     cands = []
     for u, info in found.items():
-        m = sg.measure(u, info, cookies)
+        m = sg.measure(u, info, cookies, durs)
         if m:
-            cands.append({"url": u, "dur": m[0], "height": m[1], "headers": m[2]})
-    real = [c for c in cands if c["dur"] >= a.min_length]
-    if not real:
-        return None, len(found), len(cands)
-    real.sort(key=lambda c: (c["dur"], c["height"]), reverse=True)
-    top = real[0]["dur"]
-    best = max((c for c in real if abs(c["dur"] - top) < 2), key=lambda c: c["height"])
-    return best, len(found), len(cands)
+            m["url"] = u
+            cands.append(m)
+    return sg.pick_best(cands, a.min_length, a.min_size * hd.MB), len(found), len(cands)
 
 
 def safe_name(s, fallback):
@@ -572,8 +566,8 @@ def run(a):
                         status(link, "opening", f"finding the video (round {link.attempt + 1}{extra})")
                         say(link, f"opening {link.url}" + (f"  [steps: {sname}]" if site_steps else ""))
                         try:
-                            found, cookies, title, notes, subs = run_one(p, link.url, steps, a,
-                                                                         lambda m: say(link, m))
+                            found, cookies, title, notes, subs, durs = run_one(p, link.url, steps, a,
+                                                                               lambda m: say(link, m))
                         except PageGone as e:
                             failed_try(link, str(e), retryable=False)
                             continue
@@ -582,22 +576,25 @@ def run(a):
                         except Exception as e:
                             failed_try(link, str(e).splitlines()[0][:160] or e.__class__.__name__)
                             continue
-                        c, seen, readable = choose(found, cookies, a)
+                        c, seen, readable = choose(found, cookies, a, durs)
                         if not c:
                             if not seen:
                                 reason = "no video stream appeared" + (f" ({'; '.join(notes)})" if notes else "")
                             elif not readable:
                                 reason = f"{seen} streams seen but none could be read (blocked or expired)"
                             else:
-                                reason = f"only short streams (ads?) found; none over {a.min_length:.0f}s"
+                                reason = (f"only short streams (ads?) found; none over {a.min_length:.0f}s"
+                                          f" (or {a.min_size:g} MB for video files)")
                             failed_try(link, reason)
                             continue
                         if link.base_name is None:  # same name on retries -> downloads resume
                             link.base_name = f"{link.n:03d} - {safe_name(title, f'video_{link.n:03d}')}"
                         link.cand = c
                         link.subs = subs
-                        say(link, f"found {sg.fmt(c['dur'])} video, waiting for a download slot")
-                        status(link, "waiting", f"{sg.fmt(c['dur'])} video found")
+                        what = (sg.fmt(c["dur"]) if c["dur"] else hd.fmt_size(c["size"])) + \
+                            (" video file" if c["kind"] == "file" else " video")
+                        say(link, f"found {what}, waiting for a download slot")
+                        status(link, "waiting", f"{what} found")
                         download_q.put(link)
                         handed_over = True
                     finally:
@@ -630,9 +627,10 @@ def run(a):
                 def prog(d, t, link=link):
                     link.done, link.total = d, t
                 try:
-                    saved = hd.download(c["url"], out, headers, a.quality, a.threads, retries=6, bw=bw,
-                                        log=lambda m, link=link: say(link, m), progress=prog, cancel=stop,
-                                        page_subs=link.subs, **hd.sub_kwargs(a))
+                    saved = hd.download_any(c["url"], out, headers, c["kind"], quality=a.quality,
+                                            threads=a.threads, retries=6, bw=bw,
+                                            log=lambda m, link=link: say(link, m), progress=prog, cancel=stop,
+                                            page_subs=link.subs, **hd.sub_kwargs(a))
                     finish(link, "ok", saved)
                 except hd.Cancelled:
                     pass
@@ -726,6 +724,8 @@ def main():
     u.add_argument("--chrome", action="store_true")
     u.add_argument("--match")
     u.add_argument("--min-length", type=float, default=90)
+    u.add_argument("--min-size", type=float, default=20,
+                   help="video files of unknown length: ignore ones smaller than this (MB)")
     u.add_argument("--step-wait", type=float, default=15)
     u.add_argument("--speed", type=float, default=1.0)
     u.add_argument("--timeout", type=int, default=90, help="max seconds to wait for the video after the clicks")

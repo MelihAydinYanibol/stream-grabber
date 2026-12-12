@@ -484,7 +484,7 @@ def list_files(folder):
     names = os.listdir(folder)
     for f in names:
         fp = os.path.join(folder, f)
-        if os.path.isfile(fp) and f.lower().endswith((".mp4", ".ts", ".mkv")):
+        if os.path.isfile(fp) and f.lower().endswith((".mp4", ".ts", ".mkv", ".webm", ".mov", ".m4v", ".ogv", ".avi", ".flv")):
             stem = os.path.splitext(f)[0] + "."
             subs = sum(1 for g in names if g.startswith(stem) and g.lower().endswith((".srt", ".vtt")))
             out.append({"name": f, "size": os.path.getsize(fp), "mtime": os.path.getmtime(fp), "subs": subs})
@@ -550,6 +550,8 @@ def grab_flags(d):
         f += ["--match", d["match"]]
     if d.get("min_length") not in (None, ""):
         f += ["--min-length", str(d["min_length"])]
+    if d.get("min_size") not in (None, ""):
+        f += ["--min-size", f"{num(d, 'min_size', 20, 0, 100000, float):g}"]
     if d.get("subs") is False:
         f.append("--no-subs")
     langs = ",".join(re.findall(r"[A-Za-z0-9-]+", str(d.get("sub_langs") or "")))
@@ -983,7 +985,8 @@ font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre;color:#c9cfdb}
    <label class="check"><input type="checkbox" class="subs-cb" checked> Download subtitles (when the video has them)</label>
    <details><summary>Advanced</summary>
     <div class="row"><div><label>Only streams containing</label><input id="s-match" placeholder="e.g. vidmoly"></div>
-    <div><label>Ignore shorter than (s)</label><input id="s-min" type="number" value="90"></div></div></details>
+    <div><label>Ignore shorter than (s)</label><input id="s-min" type="number" value="90"></div></div>
+    <div class="row"><div><label>Ignore video files smaller than (MB)</label><input id="s-minsize" class="pers" type="number" value="20" min="0" step="any" title="Only for video files whose length can't be measured; ads are small"></div><div></div></div></details>
    <button class="primary big" id="s-go">Grab video</button><div class="err" id="s-err"></div>
   </div>
 
@@ -1023,6 +1026,7 @@ font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre;color:#c9cfdb}
    <details><summary>Advanced</summary>
     <div class="row"><div><label>Only streams containing</label><input id="b-match" placeholder="e.g. vidmoly"></div>
     <div><label>Ignore shorter than (s)</label><input id="b-min" type="number" value="90"></div></div>
+    <div class="row"><div><label>Ignore video files smaller than (MB)</label><input id="b-minsize" class="pers" type="number" value="20" min="0" step="any" title="Only for video files whose length can't be measured; ads are small"></div><div></div></div>
     <div class="row"><div><label>Wait for each button (s)</label><input id="b-wait" type="number" value="15"></div>
     <div><label>Speed (2 = twice as fast)</label><input id="b-speed" type="number" value="1" step="0.5"></div></div>
     <div class="row"><div><label>Extra tries per link</label><input id="b-retries" type="number" value="2" min="0" max="10"></div><div></div></div>
@@ -1100,11 +1104,11 @@ $$('.subs-cb').forEach(cb=>{cb.checked=store.get('subs',true);cb.onchange=()=>{s
 for(const[id,k,d]of[['#g-sublangs','sublangs',''],['#g-subfmt','subfmt','srt']]){const el=$(id);
  el.value=store.get(k,d);el.addEventListener('change',()=>store.set(k,el.value))}
 $('#s-go').onclick=()=>go('#s-go','#s-err','/api/single',{...subOpts(),url:$('#s-url').value,name:$('#s-name').value,quality:$('#s-q').value,
- show:$('#s-show').checked,match:$('#s-match').value,min_length:$('#s-min').value,chrome:$('#g-chrome').checked,out:outDir(),
+ show:$('#s-show').checked,match:$('#s-match').value,min_length:$('#s-min').value,min_size:$('#s-minsize').value,chrome:$('#g-chrome').checked,out:outDir(),
  threads:$('#s-threads').value,limit:$('#s-limit').value});
 $('#r-go').onclick=()=>go('#r-go','#r-err','/api/record',{url:$('#r-url').value,name:$('#r-name').value,chrome:$('#g-chrome').checked});
 $('#b-go').onclick=()=>go('#b-go','#b-err','/api/bulk',{...subOpts(),links:$('#b-links').value,steps:$('#b-steps').value,quality:$('#b-q').value,
- show:$('#b-show').checked,match:$('#b-match').value,min_length:$('#b-min').value,step_wait:$('#b-wait').value,
+ show:$('#b-show').checked,match:$('#b-match').value,min_length:$('#b-min').value,min_size:$('#b-minsize').value,step_wait:$('#b-wait').value,
  speed:$('#b-speed').value,retries:$('#b-retries').value,redownload:$('#b-redl').checked,chrome:$('#g-chrome').checked,out:outDir(),
  pages:$('#b-pages').value,parallel:$('#b-par').value,threads:$('#b-threads').value,limit:$('#b-limit').value,auto_steps:$('#b-auto').checked});
 $('#b-auto').checked=store.get('auto',true);$('#b-auto').onchange=e=>store.set('auto',e.target.checked);
@@ -1208,7 +1212,7 @@ function helpFor(e){e=e.toLowerCase();
  if(e.includes('expired')||e.includes('403'))return '\n→ Grab the video again to get a fresh link; finished pieces are kept and it resumes.';
  if(e.includes('drm'))return '\n→ This video is DRM-protected and can’t be saved.';
  if(e.includes('disk')||e.includes('folder'))return '\n→ Check the download folder in Settings and free disk space.';
- if(e.includes('short streams'))return '\n→ Only ads were caught. Let the real video play, or lower “Ignore shorter than”.';
+ if(e.includes('short streams'))return '\n→ Only ads were caught. Let the real video play, or lower “Ignore shorter than” / “Ignore video files smaller than”.';
  return ''}
 async function pollLog(){if(!selJob)return;try{const r=await api(`/api/jobs/${selJob}/log?have=${logHave}`);
  const log=$('#detail .log');if(!log)return;const stick=log.scrollTop+log.clientHeight>=log.scrollHeight-30;

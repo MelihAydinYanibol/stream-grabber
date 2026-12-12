@@ -6,6 +6,8 @@ A fake video site for the tests. It behaves like the sites the tool is made for:
   /watch/<vid>?flow=steps the player only appears after clicking "Devam", then
                           "Server 2", then the play button (for record / replay)
   /hls/<vid>/master.m3u8  2 qualities (360p / 720p) + subtitle tracks, token in the URL
+  /watch/<vid>?flow=file  no HLS: a custom HTML5 <video> player in an iframe plays a small ad
+                          file, then /files/<vid>.mp4 (byte ranges, token, referer check)
 
 and can misbehave on purpose: refuse requests without the right Referer, fail
 pieces with 503, serve an HTML error page instead of video, let a link expire
@@ -46,6 +48,11 @@ def segment_bytes(vid, quality, i, size):
     return (b"\x47" + head * (size // len(head) + 1))[:size]
 
 
+def file_bytes(vid, size):
+    head = f"file {vid} ".encode()
+    return (b"\x00\x00\x00\x18ftypmp42" + head * (size // len(head) + 1))[:size]
+
+
 def encrypt(data, seq_iv_hex=IV):
     from cryptography.hazmat.primitives import padding
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -69,7 +76,13 @@ class FakeSite:
         self.dead = set()          # video ids whose page is 404
         self.fail_first = {}       # piece index -> how many 503s before it works
         self.html_once = set()     # piece indexes answered once with an HTML error page
-        self.expire_after = {}     # video id -> pieces a token serves before it "expires"
+        self.expire_after = {}     # video id -> pieces / file requests a token serves before it "expires"
+        self.file_size = 3_000_000  # direct video files (flow=file)
+        self.ad_file_size = 300_000
+        self.file_type = "video/mp4"
+        self.ranges = True         # False: the file server ignores Range and always sends everything
+        self.file_html_once = False  # answer the first ranged request after the start with an HTML page
+        self.real_files = {}       # video id -> bytes of a real video file to serve instead
         self.counts = collections.Counter()
         self._tokens = {}          # token -> [video id, pieces served]
         self._lock = threading.Lock()
@@ -88,6 +101,12 @@ class FakeSite:
     def expected(self, vid, quality="720"):
         return b"".join(segment_bytes(vid, quality, i, self.seg_size) for i in range(self.segments))
 
+    def expected_file(self, vid):
+        return self.real_files.get(vid) or file_bytes(vid, self.file_size)
+
+    def file_requests(self, vid):
+        return self.counts[f"/files/{vid}.mp4"]
+
     def piece_requests(self, vid, quality="720"):
         return sum(n for k, n in self.counts.items() if k.startswith(f"/hls/{vid}/{quality}/"))
 
@@ -99,6 +118,8 @@ class FakeSite:
     def _watch(self, vid, flow):
         title = f"Fake Show - Episode {vid}"
         embed = f"{self.player_base()}/embed/{vid}" + ("?flow=steps" if flow == "steps" else "")
+        if flow == "file":
+            embed = f"{self.player_base()}/fplayer/{vid}"
         if flow == "steps":
             body = (f"<button id=go class='btn devam' onclick=\"document.getElementById('w').innerHTML="
                     f"'<iframe src={embed} width=640 height=360></iframe>'\">Devam</button><div id=w></div>")
@@ -119,6 +140,34 @@ class FakeSite:
                     "<div id=p class=big-play style='display:none;width:300px;height:150px;background:#000;"
                     f"color:#fff' onclick=\"if(window.s)return;window.s=1;{play}\">play</div></body></html>")
         return f"<html><body style='background:#000'><script>{play}</script></body></html>"
+
+    def _file_player(self, vid):
+        """Like a site's own player: an HTML5 <video>, an ad file first, then the episode."""
+        tok = uuid.uuid4().hex[:12]
+        with self._lock:
+            self._tokens[tok] = [vid, 0]
+        return ("<html><body style='margin:0;background:#000'><div class=cvd-player>"
+                "<video id=v muted playsinline autoplay src='/files/ad.mp4'></video>"
+                "<div class=cvd-hold-speed></div></div><script>"
+                f"setTimeout(()=>{{const v=document.getElementById('v');v.src='/files/{vid}.mp4?t={tok}';"
+                "v.play().catch(()=>{});}, 1500);</script></body></html>")
+
+    def _file(self, h, data, ctype):
+        rng = h.headers.get("Range", "")
+        m = re.match(r"bytes=(\d+)-(\d*)", rng)
+        if not m or not self.ranges:
+            return h.send(200, data, ctype)
+        a = int(m.group(1))
+        b = min(int(m.group(2)) if m.group(2) else len(data) - 1, len(data) - 1)
+        if a >= len(data):
+            return h.send(416, "")
+        h.send_response(206)
+        h.send_header("Content-Type", ctype)
+        h.send_header("Content-Range", f"bytes {a}-{b}/{len(data)}")
+        h.send_header("Content-Length", str(b - a + 1))
+        h.send_header("Accept-Ranges", "bytes")
+        h.end_headers()
+        h.wfile.write(data[a:b + 1])
 
     # -------------------------------------------------------------- playlists
     def _master(self, vid, tok):
@@ -201,10 +250,32 @@ class FakeSite:
                 m = re.match(r"^/embed/(\w+)$", path)
                 if m:
                     return self.send(200, site._embed(m.group(1), flow), "text/html")
-                if path.startswith("/hls/") or path == "/key.bin":
+                m = re.match(r"^/fplayer/(\w+)$", path)
+                if m:
+                    return self.send(200, site._file_player(m.group(1)), "text/html")
+                if path.startswith(("/hls/", "/files/")) or path == "/key.bin":
                     ref = self.headers.get("Referer", "")
-                    if site.require_referer and "/embed/" not in ref:
+                    if site.require_referer and "/embed/" not in ref and "/fplayer/" not in ref:
                         return self.send(403, "<html>Forbidden</html>", "text/html")
+                if path == "/files/ad.mp4":
+                    return site._file(self, site.real_files.get("ad") or file_bytes("ad", site.ad_file_size),
+                                      site.file_type)
+                m = re.match(r"^/files/(\w+)\.mp4$", path)
+                if m:
+                    vid = m.group(1)
+                    with site._lock:
+                        t = site._tokens.get(tok)
+                        limit = site.expire_after.get(vid)
+                        bad = t is None or t[0] != vid or (limit is not None and t[1] >= limit)
+                        if not bad:
+                            t[1] += 1
+                    if bad:
+                        return self.send(403, "<html>Link expired</html>", "text/html")
+                    start = re.match(r"bytes=(\d+)", self.headers.get("Range", ""))
+                    if site.file_html_once and start and int(start.group(1)) > 0:
+                        site.file_html_once = False
+                        return self.send(200, "<!DOCTYPE html><html>Error</html>", "text/html")
+                    return site._file(self, site.expected_file(vid), site.file_type)
                 if path == "/key.bin":
                     return self.send(200, KEY, "application/octet-stream")
                 m = re.match(r"^/hls/ad/ad\.m3u8$", path)

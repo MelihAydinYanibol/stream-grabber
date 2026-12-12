@@ -5,7 +5,10 @@
 
 [![Tests](https://github.com/MelihAydinYanibol/stream-grabber/actions/workflows/tests.yml/badge.svg)](https://github.com/MelihAydinYanibol/stream-grabber/actions/workflows/tests.yml)
 
-A small local tool for saving HLS (`.m3u8`) video streams from web pages — one at a time or in bulk — with a browser-based interface.
+A small local tool for saving videos from web pages — one at a time or in bulk — with a browser-based interface. It handles both kinds of video sites:
+
+- **HLS streams** (`.m3u8` playlists split into many small pieces), used by most embed players like JW Player or Video.js;
+- **direct video files** (`.mp4`, `.webm` …) played by a site's own HTML5 `<video>` player.
 
 It works the way download managers like IDM do: a real browser opens the page, the tool watches the network traffic for the video playlist the player requests, and then downloads the pieces with the same headers the browser used and joins them into one file.
 
@@ -26,6 +29,7 @@ It works the way download managers like IDM do: a real browser opens the page, t
   - **alternative links** for each video (`main | alt1 | alt2`) tried in order
   - automatic retries; expired links are refreshed by reopening the page, and downloads resume from the pieces already saved
   - skipping of videos already downloaded, so a list can be re-run safely
+- **Direct video files** — sites with their own HTML5 player that plays a plain `.mp4` work too: the file is split into pieces downloaded over several connections at once (like IDM), with resume and the speed limit.
 - **Subtitles** — subtitle tracks that come with the video are saved next to it as `.srt` (or `.vtt`), with an optional language filter.
 - **Jobs survive a restart** — the job list is saved; jobs that were running when the app closed can be resumed with one click, keeping everything already downloaded.
 - **Links tab** — write a short Python script that prints links (numbered episodes, pages scraped from a listing, …) and send the result straight to Bulk. Templates included.
@@ -137,6 +141,7 @@ The page-scraping templates read a page's HTML directly. Sites that build their 
 | Speed limit (Mbps) | 0 (none) | Total for the whole job. It can be changed while the job runs. |
 | Extra tries per link | 2 | Extra rounds over a line's sources; each one reopens the page for a fresh link. |
 | Ignore shorter than (s) | 90 | Streams shorter than this are treated as ads. |
+| Ignore video files smaller than (MB) | 20 | Only for video files whose length can't be measured: smaller ones are treated as ads. |
 | Wait for each button (s) | 15 | How long a replayed click waits for its button to appear. |
 | Speed | 1 | 2 = wait half as long between clicks as when you recorded. |
 
@@ -159,7 +164,7 @@ generators/         your saved link scripts
 
 All features are available without the app.
 
-**`hls_download.py`** — download a stream you already have the `.m3u8` link for:
+**`hls_download.py`** — download a stream you already have the `.m3u8` link for (or a direct video file: add `--direct`, which is automatic for links ending in `.mp4`, `.webm` …):
 
 ```bash
 python hls_download.py "https://…/master.m3u8" -o video.mp4 --referer "https://player-site/" \
@@ -173,7 +178,7 @@ python stream_grab.py "https://page" --show -o video.mp4 --quality 720
 python stream_grab.py "https://page" --print-only      # just show the stream link and headers
 ```
 
-Options: `--show` (visible browser; finish with Enter or by closing the window), `--chrome`, `--match TEXT`, `--min-length 90`, `--pick`, `--threads`, `--limit`, `--no-subs`, `--sub-langs`, `--sub-format`.
+Options: `--show` (visible browser; finish with Enter or by closing the window), `--chrome`, `--match TEXT`, `--min-length 90`, `--min-size 20`, `--pick`, `--threads`, `--limit`, `--no-subs`, `--sub-langs`, `--sub-format`.
 
 **`bulk_grab.py`** — record once, then run a list:
 
@@ -198,9 +203,9 @@ Run `python <script> --help` for every option.
 
 ## How it works
 
-1. **Find** — Playwright opens the page in Chromium (or your Chrome), replays the recorded clicks or waits for yours, and records every `.m3u8` request from every frame, along with its referer, cookies and user agent.
-2. **Choose** — each playlist is read and its total length measured; the longest one wins, because ads are short. Among equal lengths the master playlist (with the most qualities) is preferred.
-3. **Download** — the chosen quality's pieces are fetched in parallel with the same headers the browser used. Each request is retried with growing pauses, and an error page served instead of video is detected. AES-128 pieces are decrypted. Pieces that still fail get a second, slower pass.
+1. **Find** — Playwright opens the page in Chromium (or your Chrome), replays the recorded clicks or waits for yours, and records every `.m3u8` request and every video file an HTML5 `<video>` loads, from every frame, along with its referer, cookies and user agent.
+2. **Choose** — each playlist is read and its total length measured; a video file's length comes from the page's `<video>` element or from ffprobe. The longest one wins, because ads are short. Among equal lengths the master playlist (with the most qualities) is preferred. A video file whose length can't be measured is judged by its size instead: the biggest one over the minimum size.
+3. **Download** — the chosen quality's pieces (or, for a video file, 4 MB byte ranges of it) are fetched in parallel with the same headers the browser used. Each request is retried with growing pauses, and an error page served instead of video is detected. AES-128 pieces are decrypted. Pieces that still fail get a second, slower pass.
 4. **Join** — the pieces are joined into one `.ts` file and remuxed to `.mp4` with ffmpeg when it's available. Subtitles fetched at the start are written next to it.
 
 The app (`app.py`) is a small Python standard-library web server. It runs the scripts as background jobs and reads their progress events.
@@ -211,7 +216,9 @@ The app (`app.py`) is a small Python standard-library web server. It runs the sc
 |---|---|
 | "the browser isn't installed" | `python -m playwright install chromium`, or tick *Use my installed Google Chrome* |
 | "no video stream was seen" | Use *Show browser window* and let the real video start playing before finishing |
-| Only ads are found | Let the real video play longer, or lower *Ignore shorter than* |
+| Only ads are found | Let the real video play longer, or lower *Ignore shorter than* / *Ignore video files smaller than* |
+| A video file downloads with 1 connection | The site's server doesn't allow split downloads; it still works, just slower |
+| YouTube / DASH-only players | Not supported (they serve audio and video separately as `.mpd`) |
 | A replayed click is "NOT FOUND" | Raise *Wait for each button*, or record again on a more typical page |
 | "link expired" / HTTP 403 | Grab again for a fresh link; already-downloaded pieces are kept |
 | Files are `.ts`, not `.mp4` | Install ffmpeg and put it on your PATH |
@@ -239,7 +246,7 @@ GitHub Actions runs the unit tests on Linux, Windows and macOS, and the end-to-e
 app.py            local web app (UI + job runner, saved job list)
 bulk_grab.py      record clicks; run a list with parallel find/download stages
 stream_grab.py    find the main video on one page
-hls_download.py   HLS downloader: retries, resume, AES-128, speed limit, subtitles
+hls_download.py   downloader for HLS streams and direct video files: retries, resume, AES-128, speed limit, subtitles
 tests/            test suite and the fake video site it runs against
 ```
 

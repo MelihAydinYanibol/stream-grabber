@@ -66,3 +66,19 @@ def issue_token(site, vid):
     html = urllib.request.urlopen(f"{base}/embed/{vid}").read().decode()
     tok = re.search(r"master\.m3u8\?t=(\w+)", html).group(1)
     return f"{base}/hls/{vid}/master.m3u8?t={tok}"
+
+
+def issue_file_link(site, vid):
+    """A fresh direct-file link, the way the page's <video> gets it."""
+    import re
+    import urllib.request
+    base = f"http://127.0.0.1:{site.port}"
+    html = urllib.request.urlopen(f"{base}/fplayer/{vid}").read().decode()
+    tok = re.search(r"/files/\w+\.mp4\?t=(\w+)", html).group(1)
+    return f"{base}/files/{vid}.mp4?t={tok}"
+
+
+@pytest.fixture
+def file_headers(site):
+    import hls_download as hd
+    return hd.make_headers(f"{site.player_base()}/fplayer/1")

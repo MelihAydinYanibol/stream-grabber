@@ -141,3 +141,46 @@ def test_app_job_is_resumed_after_the_app_closes(site, tmp_path):
         assert {f["subs"] for f in files} == {1}
     finally:
         app.stop()
+
+
+# ---------------------------------------------------------------- direct video files (custom HTML5 player)
+def test_custom_html5_player_file_is_found_by_size(site, tmp_path):
+    out = str(tmp_path / "video.mp4")
+    rc, log = run("stream_grab.py", site.page("4", "file"), "-o", out, "--min-size", "1", *FAST)
+    assert rc == 0, log
+    assert "(direct video file)" in log and "<- ad?" in log, log
+    assert open(out, "rb").read() == site.expected_file("4")
+    assert site.file_requests("4") >= 2, "the page's own <video> and the download both fetched it"
+
+
+def make_video(path, seconds, source):
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source, "-t", str(seconds),
+                    "-c:v", "mpeg4", "-q:v", "2", "-f", "mp4", str(path)], check=True)
+    return path.read_bytes()
+
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs ffmpeg to make real video files")
+def test_custom_html5_player_file_is_found_by_length(site, tmp_path):
+    # the ad is BIGGER than the episode, so only its length tells them apart
+    site.real_files = {"ad": make_video(tmp_path / "ad.mp4", 6, "nullsrc=s=320x180:r=25,geq=random(1)*255:128:128"),
+                       "5": make_video(tmp_path / "ep.mp4", 120, "color=c=black:s=64x36:r=1")}
+    assert len(site.real_files["ad"]) > len(site.real_files["5"])
+    out = tmp_path / "dl" / "video.mp4"
+    rc, log = run("stream_grab.py", site.page("5", "file"), "-o", str(out), "--min-size", "0", *FAST)
+    assert rc == 0, log
+    assert "0:02:00" in log and out.read_bytes() == site.real_files["5"], log
+
+
+def test_bulk_with_direct_video_files(site, tmp_path):
+    steps = tmp_path / "none.json"
+    steps.write_text(json.dumps({"recorded_on": site.page("1", "file"), "steps": []}))
+    links = tmp_path / "links.txt"
+    links.write_text(site.page("6", "file") + "\n" + site.page("7", "file") + "\n")
+    out = tmp_path / "out"
+    rc, log = run("bulk_grab.py", "run", str(links), str(steps), "-o", str(out), "--min-size", "1",
+                  "--pages", "2", "--parallel", "2", *FAST)
+    assert rc == 0, log
+    for n, vid in ((1, "6"), (2, "7")):
+        f = out / f"00{n} - Fake Show - Episode {vid}.mp4"
+        assert f.read_bytes() == site.expected_file(vid), log
+    assert "video file found" in log

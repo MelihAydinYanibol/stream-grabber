@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-hls_download.py - download an HLS (.m3u8) stream the way a download manager does.
+hls_download.py - download an HLS (.m3u8) stream, or a direct video file (.mp4 ...),
+the way a download manager does.
 
 Usage:
   python hls_download.py URL -o video.mp4 [--referer URL] [--cookie "a=b; c=d"]
@@ -16,6 +17,8 @@ Usage:
   --sub-langs   only these subtitle languages, e.g. en,tr
   --sub-format  srt (default) or vtt
   --sub URL     an extra subtitle file to save next to the video (repeatable)
+  --direct      the link is a video file (.mp4, .webm ...) rather than a playlist; it's
+                then split into pieces downloaded over several connections (byte ranges)
 
 Needs only the Python standard library. AES-128 encrypted streams additionally
 need:  pip install cryptography
@@ -169,17 +172,29 @@ def _describe(e):
     return f"{e.__class__.__name__}: {e}"
 
 
-def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None):
+def _pause(seconds, cancel):
+    end = time.time() + seconds
+    while time.time() < end:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("cancelled")
+        time.sleep(0.2)
+
+
+def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None, rng=None):
     """GET with retries, read in chunks (so speed limit + meter work smoothly).
-    media=True rejects HTML error pages served instead of video."""
+    media=True rejects HTML error pages served instead of video.
+    rng=(first, last): fetch only those bytes (a Range request); the answer must be exactly that."""
     last, status = None, None
     for attempt in range(retries):
         if cancel is not None and cancel.is_set():
             raise Cancelled("cancelled")
         try:
-            req = urllib.request.Request(url, headers=headers)
+            h = headers if rng is None else dict(headers, Range=f"bytes={rng[0]}-{rng[1]}")
+            req = urllib.request.Request(url, headers=h)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 ctype = (r.headers.get("Content-Type") or "").lower()
+                if rng is not None and r.status != 206 and "text/html" not in ctype:
+                    raise FetchError("the server ignored the byte range", r.status, permanent=True)
                 expected = r.headers.get("Content-Length")
                 parts = []
                 while True:
@@ -198,6 +213,8 @@ def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None
                 raise FetchError("got a web page instead of video (blocked or expired)")
             if not data:
                 raise FetchError("empty response")
+            if rng is not None and len(data) != rng[1] - rng[0] + 1:
+                raise FetchError(f"got {len(data)} bytes instead of {rng[1] - rng[0] + 1}")
             return data
         except Cancelled:
             raise
@@ -212,17 +229,15 @@ def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None
                 ra = e.headers.get("Retry-After", "")
                 wait = int(ra) if ra.isdigit() else max(wait, 5)
         except FetchError as e:
+            if e.permanent:
+                raise
             last, status = str(e), e.status
             wait = 2 ** attempt
         except Exception as e:  # timeouts, resets, DNS hiccups
             last = _describe(e)
             wait = 2 ** attempt
         if attempt < retries - 1:
-            end = time.time() + min(wait, 30) * (0.75 + random.random() / 2)
-            while time.time() < end:
-                if cancel is not None and cancel.is_set():
-                    raise Cancelled("cancelled")
-                time.sleep(0.2)
+            _pause(min(wait, 30) * (0.75 + random.random() / 2), cancel)
     raise FetchError(f"{last} after {retries} tries", status)
 
 
@@ -513,6 +528,133 @@ def write_subtitles(video_path, subs, fmt="srt", log=print):
 
 
 # ------------------------------------------------------------------ download
+def select_subtitles(sub_tracks, page_subs, sub_langs, headers, bw=None, cancel=None, log=print, retries=4):
+    """Pick the wanted playlist tracks + subtitle files the page loaded, and fetch them."""
+    langs = [l.strip().lower() for l in (sub_langs or []) if l.strip()]
+    tracks = []
+    for t in sub_tracks:
+        t["label"] = track_label(t)
+        if wanted(t["label"], t, langs):
+            tracks.append(t)
+    page_subs = list(dict.fromkeys(page_subs or []))
+    if len(page_subs) > 8:  # that many files = pieces of a subtitle playlist, not separate tracks
+        log(f"Subtitles: ignoring {len(page_subs)} subtitle pieces the page loaded")
+        page_subs = []
+    for i, u in enumerate(page_subs, 1):
+        label = page_sub_label(u)
+        t = {"url": u, "label": label or f"sub{i}", "from_page": True}
+        if wanted(label, t, langs) or (not label and not langs):
+            tracks.append(t)
+    if not tracks:
+        return []
+    return fetch_subtitles(tracks, headers, bw=bw, cancel=cancel, log=log, retries=retries)
+
+
+def _parts_dir(output, meta):
+    """Folder that keeps finished pieces between runs; wiped if it belongs to another video."""
+    out_dir = os.path.dirname(os.path.abspath(output))
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as e:
+        raise OutputError(f"can't create folder {out_dir}: {e}")
+    tmpdir = output + ".parts"
+    meta_path = os.path.join(tmpdir, "meta.json")
+    if os.path.isdir(tmpdir):
+        try:
+            with open(meta_path) as f:
+                old = json.load(f)
+        except Exception:
+            old = None
+        if old != meta:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    try:
+        os.makedirs(tmpdir, exist_ok=True)
+        with open(meta_path, "w") as f:
+            json.dump(meta, f)
+    except OSError as e:
+        raise OutputError(f"can't write to {tmpdir}: {e}")
+    return tmpdir
+
+
+def _save(path, data):
+    try:
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        raise OutputError(f"can't write to disk: {e}")
+
+
+def _get_pieces(count, part, get_piece, threads, retries, progress, cancel, log):
+    """Download pieces 0..count-1 in parallel (skipping saved ones), with a slower second
+    pass for the ones that failed. get_piece(i, tries) saves piece i to part(i)."""
+    def saved(i):
+        return os.path.exists(part(i)) and os.path.getsize(part(i)) > 0
+
+    have = sum(1 for i in range(count) if saved(i))
+    if have:
+        log(f"Resuming: {have} of {count} pieces already downloaded")
+    done_count = [have]
+    count_lock = threading.Lock()
+    if progress:
+        progress(have, count)
+
+    def one(i, tries):
+        if not saved(i):
+            get_piece(i, tries)
+
+    def run_pass(indices, n_threads, tries):
+        failed = {}
+        with cf.ThreadPoolExecutor(max_workers=n_threads) as ex:
+            futs = {ex.submit(one, i, tries): i for i in indices}
+            try:
+                for fut in cf.as_completed(futs):
+                    i = futs[fut]
+                    try:
+                        fut.result()
+                    except (OutputError, UnsupportedError, Cancelled):
+                        raise
+                    except Exception as e:
+                        failed[i] = str(e)
+                        continue
+                    with count_lock:
+                        done_count[0] += 1
+                        d = done_count[0]
+                    if progress:
+                        progress(d, count)
+            except BaseException:
+                if cancel is not None:
+                    cancel.set()
+                ex.shutdown(wait=True, cancel_futures=True)
+                raise
+        return failed
+
+    failed = run_pass([i for i in range(count) if not saved(i)], threads, retries)
+    if failed:
+        log(f"{len(failed)} pieces failed; trying them again slowly...")
+        for _ in range(15):
+            if cancel is not None and cancel.is_set():
+                raise Cancelled("cancelled")
+            time.sleep(0.2)
+        failed = run_pass(sorted(failed), max(1, threads // 4), retries + 2)
+    if failed:
+        first = next(iter(failed.values()))
+        expired = any(s in first for s in ("401", "403", "expired", "web page"))
+        raise SegmentsError(f"{len(failed)} of {count} pieces could not be downloaded "
+                            f"({first}). Progress is saved; running again resumes."
+                            + (" The link has probably expired - get a fresh one." if expired else ""))
+
+
+def _join(part, count, dest):
+    try:
+        with open(dest, "wb") as out:
+            for i in range(count):
+                with open(part(i), "rb") as f:
+                    shutil.copyfileobj(f, out)
+    except OSError as e:
+        raise OutputError(f"can't write the final file (disk full?): {e}")
+
+
 def download(url, output, headers, quality="best", threads=8, retries=6, bw=None,
              log=print, progress=None, cancel=None, subs=True, sub_langs=None, sub_format="srt",
              page_subs=None):
@@ -549,58 +691,14 @@ def download(url, output, headers, quality="best", threads=8, retries=6, bw=None
     segments = parse_media(text, url)
     if not segments:
         raise PlaylistError("no video pieces found in playlist")
-
-    sub_data = []
-    if subs:
-        langs = [l.strip().lower() for l in (sub_langs or []) if l.strip()]
-        tracks = []
-        for t in sub_tracks:
-            t["label"] = track_label(t)
-            if wanted(t["label"], t, langs):
-                tracks.append(t)
-        page_subs = list(dict.fromkeys(page_subs or []))
-        if len(page_subs) > 8:  # that many files = pieces of a subtitle playlist, not separate tracks
-            log(f"Subtitles: ignoring {len(page_subs)} subtitle pieces the page loaded")
-            page_subs = []
-        for i, u in enumerate(page_subs, 1):
-            label = page_sub_label(u)
-            t = {"url": u, "label": label or f"sub{i}", "from_page": True}
-            if wanted(label, t, langs) or (not label and not langs):
-                tracks.append(t)
-        if tracks:
-            sub_data = fetch_subtitles(tracks, headers, bw=bw, cancel=cancel, log=log, retries=min(retries, 4))
+    sub_data = (select_subtitles(sub_tracks, page_subs, sub_langs, headers, bw, cancel, log, min(retries, 4))
+                if subs else [])
     log(f"{len(segments)} segments, {threads} connections")
 
-    out_dir = os.path.dirname(os.path.abspath(output))
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-    except OSError as e:
-        raise OutputError(f"can't create folder {out_dir}: {e}")
-
-    tmpdir = output + ".parts"
-    meta = {"count": len(segments), "duration": round(total_duration(text), 1)}
-    meta_path = os.path.join(tmpdir, "meta.json")
-    if os.path.isdir(tmpdir):
-        try:
-            with open(meta_path) as f:
-                old = json.load(f)
-        except Exception:
-            old = None
-        if old != meta:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    try:
-        os.makedirs(tmpdir, exist_ok=True)
-        with open(meta_path, "w") as f:
-            json.dump(meta, f)
-    except OSError as e:
-        raise OutputError(f"can't write to {tmpdir}: {e}")
+    tmpdir = _parts_dir(output, {"count": len(segments), "duration": round(total_duration(text), 1)})
 
     def part(i):
         return os.path.join(tmpdir, f"{i:06d}")
-
-    have = sum(1 for i in range(len(segments)) if os.path.exists(part(i)) and os.path.getsize(part(i)) > 0)
-    if have:
-        log(f"Resuming: {have} of {len(segments)} pieces already downloaded")
 
     keys, key_lock = {}, threading.Lock()
 
@@ -614,76 +712,17 @@ def download(url, output, headers, quality="best", threads=8, retries=6, bw=None
             return keys[uri]
 
     def get_segment(i, tries):
-        path = part(i)
-        if os.path.exists(path) and os.path.getsize(path) > 0:
-            return
         seg_url, key, seq = segments[i]
         data = fetch(seg_url, headers, retries=tries, media=True, bw=bw, cancel=cancel)
         if key:
             data = decrypt(data, get_key(key["uri"]), key["iv"], seq)
-        try:
-            with open(path + ".tmp", "wb") as f:
-                f.write(data)
-            os.replace(path + ".tmp", path)
-        except OSError as e:
-            raise OutputError(f"can't write to disk: {e}")
+        _save(part(i), data)
 
-    done_count = [have]
-    count_lock = threading.Lock()
-    if progress:
-        progress(have, len(segments))
-
-    def run_pass(indices, n_threads, tries):
-        failed = {}
-        with cf.ThreadPoolExecutor(max_workers=n_threads) as ex:
-            futs = {ex.submit(get_segment, i, tries): i for i in indices}
-            try:
-                for fut in cf.as_completed(futs):
-                    i = futs[fut]
-                    try:
-                        fut.result()
-                    except (OutputError, UnsupportedError, Cancelled):
-                        raise
-                    except Exception as e:
-                        failed[i] = str(e)
-                        continue
-                    with count_lock:
-                        done_count[0] += 1
-                        d = done_count[0]
-                    if progress:
-                        progress(d, len(segments))
-            except BaseException:
-                if cancel is not None:
-                    cancel.set()
-                ex.shutdown(wait=True, cancel_futures=True)
-                raise
-        return failed
-
-    todo = [i for i in range(len(segments)) if not (os.path.exists(part(i)) and os.path.getsize(part(i)) > 0)]
-    failed = run_pass(todo, threads, retries)
-    if failed:
-        log(f"{len(failed)} pieces failed; trying them again slowly...")
-        for _ in range(15):
-            if cancel is not None and cancel.is_set():
-                raise Cancelled("cancelled")
-            time.sleep(0.2)
-        failed = run_pass(sorted(failed), max(1, threads // 4), retries + 2)
-    if failed:
-        first = next(iter(failed.values()))
-        expired = any(s in first for s in ("401", "403", "expired", "web page"))
-        raise SegmentsError(f"{len(failed)} of {len(segments)} pieces could not be downloaded "
-                            f"({first}). Progress is saved; running again resumes."
-                            + (" The link has probably expired - get a fresh one." if expired else ""))
+    _get_pieces(len(segments), part, get_segment, threads, retries, progress, cancel, log)
 
     final_ts = output if not output.lower().endswith(".mp4") else output[:-4] + ".ts"
     tmp_out = final_ts + ".merging"
-    try:
-        with open(tmp_out, "wb") as out:
-            for i in range(len(segments)):
-                with open(part(i), "rb") as f:
-                    shutil.copyfileobj(f, out)
-    except OSError as e:
-        raise OutputError(f"can't write the final file (disk full?): {e}")
+    _join(part, len(segments), tmp_out)
 
     if output.lower().endswith(".mp4") and shutil.which("ffmpeg"):
         r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp_out, "-c", "copy",
@@ -708,6 +747,168 @@ def download(url, output, headers, quality="best", threads=8, retries=6, bw=None
     if sub_data:
         write_subtitles(result, sub_data, sub_format, log=log)
     return result
+
+
+# ------------------------------------------------------------------ direct video files
+VIDEO_EXTS = (".mp4", ".m4v", ".webm", ".mkv", ".mov", ".ogv", ".avi", ".flv")
+CTYPE_EXT = {"video/mp4": ".mp4", "video/x-m4v": ".m4v", "video/webm": ".webm", "video/x-matroska": ".mkv",
+             "video/quicktime": ".mov", "video/ogg": ".ogv", "video/x-msvideo": ".avi", "video/x-flv": ".flv"}
+FILE_PIECE = 4 * 1024 * 1024
+MB = 1024 * 1024
+
+
+def is_video_file_url(url):
+    return url.split("?")[0].split("#")[0].lower().endswith(VIDEO_EXTS)
+
+
+def fmt_size(n):
+    return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
+
+
+def probe_file(url, headers, retries=4, cancel=None):
+    """Size, type and split-download support of a video file, from a 1-byte range request
+    (never reads the whole file). -> {"size", "ranges", "ctype"}"""
+    last = None
+    for attempt in range(retries):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("cancelled")
+        try:
+            req = urllib.request.Request(url, headers=dict(headers, Range="bytes=0-0"))
+            with urllib.request.urlopen(req, timeout=30) as r:
+                ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype.startswith("text/html"):
+                    raise FetchError("got a web page instead of video (blocked or expired)")
+                if r.status == 206:
+                    m = re.search(r"/(\d+)\s*$", r.headers.get("Content-Range") or "")
+                    return {"size": int(m.group(1)) if m else None, "ranges": bool(m), "ctype": ctype}
+                cl = r.headers.get("Content-Length") or ""
+                return {"size": int(cl) if cl.isdigit() else None, "ranges": False, "ctype": ctype}
+        except urllib.error.HTTPError as e:
+            last = _describe(e)
+            if e.code in (401, 403, 404, 410) and attempt >= 1:
+                break
+        except Cancelled:
+            raise
+        except Exception as e:
+            last = str(e) if isinstance(e, FetchError) else _describe(e)
+        if attempt < retries - 1:
+            _pause(min(2 ** attempt, 15), cancel)
+    raise FetchError(f"{last} (link expired or access refused?)" if last and ("403" in last or "401" in last)
+                     else str(last))
+
+
+def _stream_whole(url, output, headers, size, retries, bw, progress, cancel):
+    """One connection, start to end: for servers that don't allow split downloads."""
+    tmp = output + ".part"
+    last = None
+    for attempt in range(retries):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("cancelled")
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                if "text/html" in (r.headers.get("Content-Type") or "").lower():
+                    raise FetchError("got a web page instead of video (blocked or expired)")
+                cl = r.headers.get("Content-Length") or ""
+                total = size or (int(cl) if cl.isdigit() else 0)
+                got = 0
+                try:
+                    f = open(tmp, "wb")
+                except OSError as e:
+                    raise OutputError(f"can't write to disk: {e}")
+                with f:
+                    while True:
+                        if cancel is not None and cancel.is_set():
+                            raise Cancelled("cancelled")
+                        c = r.read(CHUNK)
+                        if not c:
+                            break
+                        try:
+                            f.write(c)
+                        except OSError as e:
+                            raise OutputError(f"can't write to disk: {e}")
+                        got += len(c)
+                        if bw is not None:
+                            bw.consume(len(c))
+                        if progress and total:
+                            progress(min(got, total) // MB, max(1, total // MB))
+            if total and got < total:
+                raise FetchError(f"connection ended early ({fmt_size(got)} of {fmt_size(total)})")
+            if not got:
+                raise FetchError("empty response")
+            os.replace(tmp, output)
+            return
+        except (Cancelled, OutputError):
+            raise
+        except urllib.error.HTTPError as e:
+            last = _describe(e)
+            if e.code in (401, 403, 404, 410) and attempt >= 1:
+                break
+        except Exception as e:
+            last = str(e) if isinstance(e, FetchError) else _describe(e)
+        if attempt < retries - 1:
+            _pause(min(2 ** attempt, 30), cancel)
+    expired = last and any(x in last for x in ("401", "403", "expired", "web page"))
+    raise SegmentsError(f"the video file could not be downloaded ({last})"
+                        + (". The link has probably expired - get a fresh one." if expired else ""))
+
+
+def download_file(url, output, headers, threads=8, retries=6, bw=None, log=print, progress=None,
+                  cancel=None, subs=True, sub_langs=None, sub_format="srt", page_subs=None,
+                  piece_size=FILE_PIECE, **_ignored):
+    """Download a direct video file (an .mp4 an HTML5 <video> plays, not HLS) the way a download
+    manager does: split into pieces fetched over several connections with byte ranges, resumable.
+    The output's extension follows the file's real type (.mp4, .webm, ...). Returns the saved path."""
+    threads = max(1, int(threads))
+    try:
+        info = probe_file(url, headers, retries=min(retries, 4), cancel=cancel)
+    except FetchError as e:
+        raise PlaylistError(f"could not read the video file: {e}")
+    ctype = info["ctype"]
+    if "mpegurl" in ctype:
+        raise PlaylistError("this link is an HLS playlist, not a video file")
+    if ctype.startswith(("text/", "application/json", "application/xml", "image/")):
+        raise PlaylistError(f"the link isn't a video file ({ctype})")
+    path_ext = os.path.splitext(url.split("?")[0])[1].lower()
+    ext = CTYPE_EXT.get(ctype) or (path_ext if path_ext in VIDEO_EXTS else ".mp4")
+    base, old_ext = os.path.splitext(output)
+    if old_ext.lower() in VIDEO_EXTS + (".ts", ""):
+        output = base + ext
+    sub_data = select_subtitles([], page_subs, sub_langs, headers, bw, cancel, log, min(retries, 4)) if subs else []
+
+    size = info["size"]
+    if size and info["ranges"]:
+        n = max(1, -(-size // piece_size))
+        log(f"Direct video file: {fmt_size(size)} in {n} pieces, {threads} connections")
+        tmpdir = _parts_dir(output, {"size": size, "piece": piece_size})
+
+        def part(i):
+            return os.path.join(tmpdir, f"{i:06d}")
+
+        def get_piece(i, tries):
+            first = i * piece_size
+            data = fetch(url, headers, retries=tries, media=True, bw=bw, cancel=cancel,
+                         rng=(first, min(size, first + piece_size) - 1))
+            _save(part(i), data)
+
+        _get_pieces(n, part, get_piece, threads, retries, progress, cancel, log)
+        _join(part, n, output + ".joining")
+        os.replace(output + ".joining", output)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    else:
+        log("Direct video file" + (f": {fmt_size(size)}" if size else "")
+            + " - the server doesn't allow split downloads, so 1 connection is used")
+        _stream_whole(url, output, headers, size, retries, bw, progress, cancel)
+
+    if sub_data:
+        write_subtitles(output, sub_data, sub_format, log=log)
+    return output
+
+
+def download_any(url, output, headers, kind="hls", **kw):
+    """kind: 'hls' (an .m3u8 playlist) or 'file' (a direct video file)."""
+    if kind == "file":
+        return download_file(url, output, headers, **kw)
+    return download(url, output, headers, **kw)
 
 
 # ------------------------------------------------------------------ CLI
@@ -753,8 +954,8 @@ def sub_cli_flags(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Download an HLS stream to one file.")
-    p.add_argument("url", help=".m3u8 URL (master or media playlist)")
+    p = argparse.ArgumentParser(description="Download an HLS stream or a direct video file to one file.")
+    p.add_argument("url", help=".m3u8 URL (master or media playlist), or a direct video file with --direct")
     p.add_argument("-o", "--output", default="video.ts")
     p.add_argument("--referer")
     p.add_argument("--cookie")
@@ -766,6 +967,9 @@ def main():
     p.add_argument("--control", help="JSON file with {\"limit_mbps\": X}, re-read every second")
     p.add_argument("--events", action="store_true", help="machine-readable progress lines")
     add_sub_args(p)
+    p.add_argument("--direct", action="store_true",
+                   help="the link is a direct video file (.mp4 etc.), not an .m3u8 playlist; "
+                        "automatic when the link ends in a video extension")
     p.add_argument("--sub", action="append", default=[], metavar="URL",
                    help="extra subtitle file to save (.vtt/.srt or a subtitle playlist); repeatable")
     args = p.parse_args()
@@ -807,9 +1011,10 @@ def main():
     if args.limit:
         emit(f"Speed limit: {args.limit:g} Mbps")
     try:
-        result = download(args.url, args.output, headers, args.quality, args.threads, args.retries,
-                          bw=bw, log=emit, progress=on_progress, cancel=cancel, **sub_kwargs(args),
-                          page_subs=args.sub)
+        kind = "file" if args.direct or is_video_file_url(args.url) else "hls"
+        result = download_any(args.url, args.output, headers, kind, quality=args.quality, threads=args.threads,
+                              retries=args.retries, bw=bw, log=emit, progress=on_progress, cancel=cancel,
+                              page_subs=args.sub, **sub_kwargs(args))
         finished.set()
         if not args.events:
             print()
