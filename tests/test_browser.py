@@ -84,7 +84,7 @@ def test_record_and_replay_with_alternatives_expiry_and_skips(site, tmp_path):
     ]) + "\n")
     out = tmp_path / "out"
     args = ["run", str(links), str(steps_file), "-o", str(out), "--quality", "720", "--pages", "2",
-            "--parallel", "2", "--retries", "2", *FAST]
+            "--parallel", "2", "--retries", "2", "--no-polite", *FAST]
     rc, log = run("bulk_grab.py", *args)
     assert rc == 0, log
 
@@ -103,6 +103,22 @@ def test_record_and_replay_with_alternatives_expiry_and_skips(site, tmp_path):
     # a second run only retries what's missing
     rc, log = run("bulk_grab.py", *args)
     assert "Finished: 0 downloaded, 3 skipped, 1 failed" in log, log
+
+
+def test_polite_mode_is_on_by_default(site, tmp_path):
+    steps_file = tmp_path / "steps.json"
+    record_steps(site, steps_file)
+    links = tmp_path / "links.txt"
+    links.write_text(site.page("1", "steps") + "\n" + site.page("2", "steps") + "\n")
+    out = tmp_path / "out"
+    rc, log = run("bulk_grab.py", "run", str(links), str(steps_file), "-o", str(out), "--quality", "720",
+                  "--pages", "3", "--parallel", "3", "--pause", "2-3", *FAST)
+    assert rc == 0, log
+    assert "Polite mode:" in log and "pages 3 -> 1" in log, log
+    assert "pages at once: 1 | videos at once: 1" in log
+    assert "before opening the next page" in log, "the second page should wait for its turn"
+    report = json.load(open(out / "report.json"))
+    assert [r["status"] for r in report] == ["ok", "ok"], log
 
 
 def test_app_job_is_resumed_after_the_app_closes(site, tmp_path):
