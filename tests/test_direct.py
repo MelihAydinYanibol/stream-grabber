@@ -82,6 +82,24 @@ def test_measure_sends_the_browsers_headers(site, file_headers, tmp_path):
     assert not {":method", "range", "accept-encoding"} & set(m["headers"])
 
 
+def test_server_ignoring_the_end_of_ranges_still_works(site, file_headers, tmp_path):
+    # answers "bytes=X-Y" with everything from X on: each piece must stop at its own end
+    site.ranges_open_ended = True
+    log = []
+    path = get(site, file_headers, tmp_path, threads=3, retries=1, log=log.append)
+    assert open(path, "rb").read() == site.expected_file("1")
+    assert not any("failed" in line for line in log), log
+
+
+def test_failed_pieces_are_logged_once(site, file_headers, tmp_path):
+    site.expire_after["1"] = 3
+    log = []
+    with pytest.raises(hd.SegmentsError):
+        get(site, file_headers, tmp_path, threads=2, retries=1, log=log.append)
+    said = [line for line in log if "(will be tried again)" in line]
+    assert said and len(said) <= 3 and "403" in said[0], log
+
+
 def test_server_without_byte_ranges_uses_one_connection(site, file_headers, tmp_path):
     site.ranges = False
     log = []

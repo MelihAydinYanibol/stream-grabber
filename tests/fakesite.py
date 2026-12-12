@@ -83,6 +83,7 @@ class FakeSite:
         self.ranges = True         # False: the file server ignores Range and always sends everything
         self.file_html_once = False  # answer the first ranged request after the start with an HTML page
         self.real_files = {}       # video id -> bytes of a real video file to serve instead
+        self.ranges_open_ended = False  # answer every range with the rest of the file (ignore its end)
         self.file_needs_browser_headers = False  # refuse files unless Sec-Fetch-Dest: video (as <video> sends)
         self.counts = collections.Counter()
         self._tokens = {}          # token -> [video id, pieces served]
@@ -159,7 +160,7 @@ class FakeSite:
         if not m or not self.ranges:
             return h.send(200, data, ctype)
         a = int(m.group(1))
-        b = min(int(m.group(2)) if m.group(2) else len(data) - 1, len(data) - 1)
+        b = min(int(m.group(2)) if m.group(2) and not self.ranges_open_ended else len(data) - 1, len(data) - 1)
         if a >= len(data):
             return h.send(416, "")
         h.send_response(206)
@@ -168,7 +169,10 @@ class FakeSite:
         h.send_header("Content-Length", str(b - a + 1))
         h.send_header("Accept-Ranges", "bytes")
         h.end_headers()
-        h.wfile.write(data[a:b + 1])
+        try:
+            h.wfile.write(data[a:b + 1])
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client had what it needed and hung up
 
     # -------------------------------------------------------------- playlists
     def _master(self, vid, tok):

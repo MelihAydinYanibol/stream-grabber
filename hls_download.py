@@ -225,23 +225,35 @@ def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None
             h = headers if rng is None else dict(headers, Range=f"bytes={rng[0]}-{rng[1]}")
             req = urllib.request.Request(url, headers=h)
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                ctype = (r.headers.get("Content-Type") or "").lower()
-                if rng is not None and r.status != 206 and "text/html" not in ctype:
-                    raise FetchError("the server ignored the byte range", r.status, permanent=True)
+                want = None if rng is None else rng[1] - rng[0] + 1
+                parts, got = [], 0
+                if rng is not None:
+                    if r.status != 206:
+                        head = r.read(64)
+                        if head.lstrip().lower().startswith((b"<!doctype", b"<html", b"<head", b"<body")):
+                            raise FetchError("got a web page instead of video (blocked or expired)")
+                        raise FetchError("the server ignored the byte range", r.status, permanent=True)
+                    m = re.match(r"bytes\s+(\d+)-", r.headers.get("Content-Range") or "")
+                    if m and int(m.group(1)) != rng[0]:
+                        raise FetchError(f"the server sent bytes from {m.group(1)} instead of {rng[0]}")
                 expected = r.headers.get("Content-Length")
-                parts = []
                 while True:
                     if cancel is not None and cancel.is_set():
                         raise Cancelled("cancelled")
-                    c = r.read(CHUNK)
+                    # some servers ignore the end of the range and send the rest of the file:
+                    # stop once the piece is complete
+                    c = r.read(CHUNK if want is None else min(CHUNK, want - got))
                     if not c:
                         break
                     parts.append(c)
+                    got += len(c)
                     if bw is not None:
                         bw.consume(len(c))
+                    if want is not None and got >= want:
+                        break
                 data = b"".join(parts)
-            if expected and expected.isdigit() and len(data) < int(expected):
-                raise FetchError(f"incomplete ({len(data)} of {expected} bytes)")
+            if want is not None:
+                expected = None  # checked against the piece size below
             # judged by the bytes: some servers label real video as text/html
             if media and data[:64].lstrip().lower().startswith((b"<!doctype", b"<html", b"<head", b"<body")):
                 raise FetchError("got a web page instead of video (blocked or expired)")
@@ -630,6 +642,7 @@ def _get_pieces(count, part, get_piece, threads, retries, progress, cancel, log)
         log(f"Resuming: {have} of {count} pieces already downloaded")
     done_count = [have]
     count_lock = threading.Lock()
+    reported = set()
     if progress:
         progress(have, count)
 
@@ -650,6 +663,10 @@ def _get_pieces(count, part, get_piece, threads, retries, progress, cancel, log)
                         raise
                     except Exception as e:
                         failed[i] = str(e)
+                        with count_lock:  # say what goes wrong, without flooding the log
+                            if len(reported) < 3 and str(e) not in reported:
+                                reported.add(str(e))
+                                log(f"piece {i + 1} of {count} failed: {e} (will be tried again)")
                         continue
                     with count_lock:
                         done_count[0] += 1
