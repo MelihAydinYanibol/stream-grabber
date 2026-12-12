@@ -83,6 +83,7 @@ class FakeSite:
         self.ranges = True         # False: the file server ignores Range and always sends everything
         self.file_html_once = False  # answer the first ranged request after the start with an HTML page
         self.real_files = {}       # video id -> bytes of a real video file to serve instead
+        self.file_needs_browser_headers = False  # refuse files unless Sec-Fetch-Dest: video (as <video> sends)
         self.counts = collections.Counter()
         self._tokens = {}          # token -> [video id, pieces served]
         self._lock = threading.Lock()
@@ -271,6 +272,8 @@ class FakeSite:
                             t[1] += 1
                     if bad:
                         return self.send(403, "<html>Link expired</html>", "text/html")
+                    if site.file_needs_browser_headers and self.headers.get("Sec-Fetch-Dest") != "video":
+                        return self.send(403, "<html>Downloads not allowed</html>", "text/html")
                     start = re.match(r"bytes=(\d+)", self.headers.get("Range", ""))
                     if site.file_html_once and start and int(start.group(1)) > 0:
                         site.file_html_once = False

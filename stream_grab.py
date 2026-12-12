@@ -148,9 +148,10 @@ def probe_duration(url, headers):
     exe = shutil.which("ffprobe")
     if not exe:
         return 0
-    hdr = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    ua = next((v for k, v in headers.items() if k.lower() == "user-agent"), None)
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k.lower() != "user-agent")
     try:
-        r = subprocess.run([exe, "-v", "error", "-headers", hdr, "-show_entries", "format=duration",
+        r = subprocess.run([exe, "-v", "error", "-headers", hdr] + (["-user_agent", ua] if ua else []) + ["-show_entries", "format=duration",
                             "-of", "default=nw=1:nk=1", url], capture_output=True, text=True, timeout=25)
         return float(r.stdout.strip().splitlines()[0])
     except Exception:
@@ -243,11 +244,22 @@ def cookie_header(cookies, url):
     return "; ".join(pairs)
 
 
+SKIP_HEADERS = {"host", "range", "accept-encoding", "content-length", "connection", "if-range",
+                "if-none-match", "if-modified-since", "priority"}
+
+
+def why_unreadable(found):
+    """The reason the first unreadable stream gave, for the log."""
+    return next((i["why"] for i in found.values() if i.get("why")), "")
+
+
 def measure(url, info, cookies, durs=None):
     """Check a caught video. Returns {"kind", "dur", "height", "size", "headers"} or None if it
     can't be read. dur is 0 when a video file's length can't be found out."""
-    h = {k: v for k, v in info["headers"].items()
-         if k.lower() in ("user-agent", "referer", "origin", "cookie")}
+    # send what the browser sent (some servers check sec-fetch-*, accept, ...), minus what
+    # depends on the single request or that urllib handles itself
+    h = {k.lower(): v for k, v in info["headers"].items()
+         if not k.startswith(":") and k.lower() not in SKIP_HEADERS}
     h.setdefault("referer", info["frame"])
     if "cookie" not in h:
         c = cookie_header(cookies, url)
@@ -256,17 +268,22 @@ def measure(url, info, cookies, durs=None):
     if info.get("kind") == "file":
         try:
             p = hd.probe_file(url, h, retries=2)
-        except Exception:
+        except Exception as e:
+            info["why"] = str(e) or e.__class__.__name__
             return None
-        if p["ctype"].startswith(("text/", "image/", "audio/")) or "mpegurl" in p["ctype"]:
+        problem = hd.file_problem(p, allow_audio=False)
+        if problem:
+            info["why"] = problem
             return None
         dur = (durs or {}).get(url) or probe_duration(url, h)
         return {"kind": "file", "dur": dur, "height": 0, "size": p["size"] or 0, "headers": h}
     try:
         text = hd.fetch(url, h, retries=2).decode("utf-8", "replace")
-    except Exception:
+    except Exception as e:
+        info["why"] = str(e) or e.__class__.__name__
         return None
     if not text.lstrip().startswith("#EXTM3U"):
+        info["why"] = "not an HLS playlist"
         return None
     height, media_url = 0, url
     if "#EXT-X-STREAM-INF" in text:  # master: measure via its first variant
@@ -364,7 +381,7 @@ def main():
     for u, info in found.items():
         m = measure(u, info, cookies, durs)
         if m is None:
-            print(f"  [unreadable / expired] {u[:80]}")
+            print(f"  [unreadable] {u[:80]}\n      reason: {info.get('why') or 'unknown'}")
             continue
         m["url"] = u
         cands.append(m)
@@ -405,12 +422,7 @@ def main():
     if not a.no_subs:
         for s in subs:
             cmd += ["--sub", s]
-    if h.get("referer"):
-        cmd += ["--referer", h["referer"]]
-    if h.get("user-agent"):
-        cmd += ["--user-agent", h["user-agent"]]
-    if h.get("cookie"):
-        cmd += ["--cookie", h["cookie"]]
+    cmd += hd.header_flags(h)
     print()
     rc = subprocess.call(cmd)
     if rc == 3:  # some pieces failed: one more go, resuming from the saved pieces

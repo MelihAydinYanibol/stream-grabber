@@ -717,7 +717,9 @@ def run(a):
                             if not seen:
                                 reason = "no video stream appeared" + (f" ({'; '.join(notes)})" if notes else "")
                             elif not readable:
-                                reason = f"{seen} streams seen but none could be read (blocked or expired)"
+                                why = sg.why_unreadable(found)
+                                reason = (f"{seen} streams seen but none could be read"
+                                          + (f": {why}" if why else " (blocked or expired)"))
                             else:
                                 reason = (f"only short streams (ads?) found; none over {a.min_length:.0f}s"
                                           f" (or {a.min_size:g} MB for video files)")
@@ -755,7 +757,7 @@ def run(a):
                 c = link.cand
                 out = os.path.join(a.out_dir, link.base_name + ".mp4")
                 h = c["headers"]
-                headers = hd.make_headers(h.get("referer"), h.get("cookie"), h.get("user-agent"))
+                headers = hd.browser_headers(h)
                 status(link, "downloading", os.path.basename(out))
                 say(link, f"downloading -> {os.path.basename(out)}")
                 with lock:

@@ -31,9 +31,55 @@ def test_split_download_over_several_connections(site, file_headers, tmp_path):
 
 
 def test_extension_follows_the_real_file_type(site, file_headers, tmp_path):
+    site.real_files = {"1": b"\x1a\x45\xdf\xa3\x9fB\x86\x81\x01webm" + bytes(500_000)}
+    site.file_type = "application/octet-stream"
+    path = get(site, file_headers, tmp_path, name="v.mp4")
+    assert path.endswith("v.webm") and open(path, "rb").read() == site.expected_file("1")
+
+
+def test_content_type_is_used_when_the_bytes_are_unknown(site, file_headers, tmp_path):
+    site.real_files = {"1": bytes(range(256)) * 2000}
     site.file_type = "video/webm"
     path = get(site, file_headers, tmp_path, name="v.mp4")
     assert path.endswith("v.webm") and open(path, "rb").read() == site.expected_file("1")
+
+
+def test_wrong_content_type_is_ignored_when_the_bytes_are_video(site, file_headers, tmp_path):
+    # links without an extension often come back as text/plain or text/html
+    for ctype in ("text/plain", "text/html"):
+        site.file_type = ctype
+        path = get(site, file_headers, tmp_path, name=f"{ctype.replace('/', '-')}.mp4")
+        assert open(path, "rb").read() == site.expected_file("1"), ctype
+
+
+@pytest.mark.parametrize("head,kind", [
+    (b"\x00\x00\x00\x20ftypisom", ".mp4"), (b"\x00\x00\x00\x14ftypqt  ", ".mov"),
+    (b"\x1a\x45\xdf\xa3\x01\x00webm", ".webm"), (b"\x1a\x45\xdf\xa3\x01\x00matroska", ".mkv"),
+    (b"FLV\x01", ".flv"), (b"#EXTM3U\n#EXT-X-VERSION:3", "hls"), (b"\n <!DOCTYPE html><html>", "page"),
+    (b'{"error": "expired"}', "page"), (bytes(64), None),
+])
+def test_sniff(head, kind):
+    assert hd.sniff(head) == kind
+
+
+def test_measure_reports_why_a_stream_cannot_be_read(site, tmp_path):
+    import stream_grab as sg
+    info = {"headers": {"user-agent": "x"}, "frame": "http://127.0.0.1/other", "kind": "file"}
+    assert sg.measure(issue_file_link(site, "1"), info, []) is None
+    assert "403" in info["why"], info
+    assert sg.why_unreadable({"a": {}, "b": info}) == info["why"]
+
+
+def test_measure_sends_the_browsers_headers(site, file_headers, tmp_path):
+    import stream_grab as sg
+    site.file_needs_browser_headers = True
+    seen = dict(file_headers, **{":method": "GET", "sec-fetch-dest": "video", "range": "bytes=0-",
+                                 "accept-encoding": "gzip"})
+    info = {"headers": seen, "frame": "", "kind": "file"}
+    m = sg.measure(issue_file_link(site, "1"), info, [])
+    assert m and m["size"] == site.file_size, info.get("why")
+    assert m["headers"]["sec-fetch-dest"] == "video"
+    assert not {":method", "range", "accept-encoding"} & set(m["headers"])
 
 
 def test_server_without_byte_ranges_uses_one_connection(site, file_headers, tmp_path):
@@ -63,6 +109,14 @@ def test_expired_link_keeps_pieces_and_resumes(site, file_headers, tmp_path):
 def test_error_page_instead_of_video_is_retried(site, file_headers, tmp_path):
     site.file_html_once = True
     path = get(site, file_headers, tmp_path, threads=2)
+    assert open(path, "rb").read() == site.expected_file("1")
+
+
+def test_server_wanting_browser_headers_refuses_plain_requests(site, file_headers, tmp_path):
+    site.file_needs_browser_headers = True
+    with pytest.raises(hd.PlaylistError, match="403"):
+        get(site, file_headers, tmp_path, retries=2)
+    path = get(site, dict(file_headers, **{"Sec-Fetch-Dest": "video"}), tmp_path)
     assert open(path, "rb").read() == site.expected_file("1")
 
 
@@ -143,3 +197,13 @@ class Req:
 ])
 def test_stream_kind(url, rtype, kind):
     assert sg.stream_kind(Req(url, rtype)) == kind
+
+
+def test_browser_headers_survive_the_command_line():
+    h = {"referer": "https://a/p", "user-agent": "UA 1", "cookie": "x=1; y=2",
+         "sec-fetch-dest": "video", "accept": "*/*;q=0.8", "sec-ch-ua": '"Chromium";v="1"'}
+    flags = hd.header_flags(h)
+    extra = hd.parse_header_args([flags[i + 1] for i, f in enumerate(flags) if f == "--header"])
+    assert hd.make_headers("https://a/p", "x=1; y=2", "UA 1", extra) == hd.browser_headers(h)
+    assert hd.browser_headers(h)["Sec-Fetch-Dest"] == "video"
+    assert hd.browser_headers(h)["Accept"] == "*/*;q=0.8"

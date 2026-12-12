@@ -200,3 +200,13 @@ def test_bulk_with_direct_video_files(site, tmp_path):
         f = out / f"00{n} - Fake Show - Episode {vid}.mp4"
         assert f.read_bytes() == site.expected_file(vid), log
     assert "video file found" in log
+
+
+def test_picky_file_server_with_wrong_content_type(site, tmp_path):
+    # like a site whose video server checks the browser's headers and sends text/plain
+    site.file_needs_browser_headers = True
+    site.file_type = "text/plain"
+    out = str(tmp_path / "video.mp4")
+    rc, log = run("stream_grab.py", site.page("8", "file"), "-o", out, "--min-size", "1", *FAST)
+    assert rc == 0, log
+    assert open(out, "rb").read() == site.expected_file("8")

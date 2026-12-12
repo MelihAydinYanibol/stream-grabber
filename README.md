@@ -239,6 +239,7 @@ The app (`app.py`) is a small Python standard-library web server. It runs the sc
 | A video file downloads with 1 connection | The site's server doesn't allow split downloads; it still works, just slower |
 | YouTube / DASH-only players | Not supported (they serve audio and video separately as `.mpd`) |
 | A replayed click is "NOT FOUND" | Raise *Wait for each button*, or record again on a more typical page |
+| "streams seen but none could be read: …" | The text after the colon is the server's answer. The same headers the browser sent (cookies, referer, `sec-fetch-*`) are reused and the file's type is judged by its first bytes, so a 403 here usually means the link only works once or only inside the browser; try *Use my installed Google Chrome* |
 | "link expired" / HTTP 403 | Grab again for a fresh link; already-downloaded pieces are kept |
 | Files are `.ts`, not `.mp4` | Install ffmpeg and put it on your PATH |
 | Port 8777 is busy | Set `STREAM_GRABBER_PORT=8778` before starting |

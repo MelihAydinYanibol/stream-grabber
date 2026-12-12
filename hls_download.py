@@ -5,7 +5,7 @@ the way a download manager does.
 
 Usage:
   python hls_download.py URL -o video.mp4 [--referer URL] [--cookie "a=b; c=d"]
-                         [--user-agent UA] [--quality best|worst|720]
+                         [--user-agent UA] [--header "Name: value" ...] [--quality best|worst|720]
                          [--threads 8] [--limit 20] [--retries 6]
 
   --threads N   connections used at the same time for this video (default 8)
@@ -150,8 +150,10 @@ def fmt_rate(bps):
 
 
 # ------------------------------------------------------------------ http
-def make_headers(referer=None, cookie=None, user_agent=None):
+def make_headers(referer=None, cookie=None, user_agent=None, extra=None):
     h = {"User-Agent": user_agent or DEFAULT_UA, "Accept": "*/*"}
+    for k, v in (extra or {}).items():  # other headers the browser sent (accept, sec-fetch-*, ...)
+        h["-".join(w.capitalize() for w in k.split("-"))] = v
     if referer:
         h["Referer"] = referer
         parts = referer.split("/")
@@ -160,6 +162,37 @@ def make_headers(referer=None, cookie=None, user_agent=None):
     if cookie:
         h["Cookie"] = cookie
     return h
+
+
+MAIN_HEADERS = ("referer", "cookie", "user-agent")
+
+
+def browser_headers(h):
+    """Download headers from what the browser sent for a stream (as stream_grab.measure keeps it)."""
+    return make_headers(h.get("referer"), h.get("cookie"), h.get("user-agent"),
+                        {k: v for k, v in h.items() if k not in MAIN_HEADERS})
+
+
+def header_flags(h):
+    """CLI flags that give hls_download.py the same headers."""
+    flags = []
+    for k, flag in (("referer", "--referer"), ("user-agent", "--user-agent"), ("cookie", "--cookie")):
+        if h.get(k):
+            flags += [flag, h[k]]
+    for k, v in h.items():
+        if k not in MAIN_HEADERS:
+            flags += ["--header", f"{k}: {v}"]
+    return flags
+
+
+def parse_header_args(items):
+    extra = {}
+    for item in items or []:
+        k, sep, v = item.partition(":")
+        if not sep or not k.strip():
+            raise SystemExit(f'--header needs "Name: value", got {item!r}')
+        extra[k.strip().lower()] = v.strip()
+    return extra
 
 
 def _describe(e):
@@ -182,7 +215,7 @@ def _pause(seconds, cancel):
 
 def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None, rng=None):
     """GET with retries, read in chunks (so speed limit + meter work smoothly).
-    media=True rejects HTML error pages served instead of video.
+    media=True rejects HTML error pages served instead of video (by their content, not the label).
     rng=(first, last): fetch only those bytes (a Range request); the answer must be exactly that."""
     last, status = None, None
     for attempt in range(retries):
@@ -209,7 +242,8 @@ def fetch(url, headers, retries=6, media=False, timeout=30, bw=None, cancel=None
                 data = b"".join(parts)
             if expected and expected.isdigit() and len(data) < int(expected):
                 raise FetchError(f"incomplete ({len(data)} of {expected} bytes)")
-            if media and ("text/html" in ctype or data[:15].lstrip().lower().startswith((b"<!doctype", b"<html"))):
+            # judged by the bytes: some servers label real video as text/html
+            if media and data[:64].lstrip().lower().startswith((b"<!doctype", b"<html", b"<head", b"<body")):
                 raise FetchError("got a web page instead of video (blocked or expired)")
             if not data:
                 raise FetchError("empty response")
@@ -765,24 +799,70 @@ def fmt_size(n):
     return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
 
 
+def sniff(head):
+    """What a file is, from its first bytes: a video extension ('.mp4', '.webm', ...), 'hls' for a
+    playlist, 'page' for HTML/JSON/XML, or None if unknown. Servers often send a wrong
+    Content-Type for links without an extension, so the bytes are trusted over the header."""
+    h = bytes(head[:1024])
+    if h[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide"):
+        return ".mov" if h[8:10] == b"qt" else ".mp4"
+    if h[:4] == b"\x1a\x45\xdf\xa3":
+        return ".mkv" if b"matroska" in h[:64] else ".webm"
+    if h[:3] == b"FLV":
+        return ".flv"
+    if h[:4] == b"RIFF" and h[8:11] == b"AVI":
+        return ".avi"
+    if h[:4] == b"OggS":
+        return ".ogv"
+    if h[:1] == b"\x47" and (len(h) < 189 or h[188:189] == b"\x47"):
+        return ".ts"
+    t = h.lstrip(b"\xef\xbb\xbf \t\r\n")[:16].lower()
+    if t.startswith(b"#extm3u"):
+        return "hls"
+    if t.startswith((b"<", b"{", b"[")):
+        return "page"
+    return None
+
+
+def file_problem(info, allow_audio=True):
+    """Why a probed link isn't a downloadable video file, or None if it is."""
+    kind, ctype = info.get("kind"), info.get("ctype", "")
+    if kind in VIDEO_EXTS + (".ts",):
+        return None
+    if kind == "hls" or "mpegurl" in ctype:
+        return "this link is an HLS playlist, not a video file"
+    if kind == "page" or ctype.startswith("text/html"):
+        return f"got a web page instead of video (blocked or expired; {ctype or 'no type'})"
+    bad = ("text/", "application/json", "application/xml", "image/") + (() if allow_audio else ("audio/",))
+    if ctype.startswith(bad):
+        return f"the link isn't a video file ({ctype})"
+    return None
+
+
 def probe_file(url, headers, retries=4, cancel=None):
-    """Size, type and split-download support of a video file, from a 1-byte range request
-    (never reads the whole file). -> {"size", "ranges", "ctype"}"""
+    """Size, type and split-download support of a video file. Asks for the file the way a browser's
+    <video> does (Range: bytes=0-) but reads only the first 1 KB.
+    -> {"size", "ranges", "ctype", "kind"} (kind: see sniff())"""
     last = None
     for attempt in range(retries):
         if cancel is not None and cancel.is_set():
             raise Cancelled("cancelled")
         try:
-            req = urllib.request.Request(url, headers=dict(headers, Range="bytes=0-0"))
+            req = urllib.request.Request(url, headers=dict(headers, Range="bytes=0-"))
             with urllib.request.urlopen(req, timeout=30) as r:
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                if ctype.startswith("text/html"):
-                    raise FetchError("got a web page instead of video (blocked or expired)")
+                head = r.read(1024)
+                info = {"ctype": ctype, "kind": sniff(head)}
                 if r.status == 206:
                     m = re.search(r"/(\d+)\s*$", r.headers.get("Content-Range") or "")
-                    return {"size": int(m.group(1)) if m else None, "ranges": bool(m), "ctype": ctype}
-                cl = r.headers.get("Content-Length") or ""
-                return {"size": int(cl) if cl.isdigit() else None, "ranges": False, "ctype": ctype}
+                    info.update(size=int(m.group(1)) if m else None, ranges=bool(m))
+                else:
+                    cl = r.headers.get("Content-Length") or ""
+                    info.update(size=int(cl) if cl.isdigit() else None,
+                                ranges=cl.isdigit() and "bytes" in (r.headers.get("Accept-Ranges") or "").lower())
+                if info["kind"] == "page" or (ctype.startswith("text/html") and info["kind"] is None):
+                    raise FetchError(file_problem(info))
+                return info
         except urllib.error.HTTPError as e:
             last = _describe(e)
             if e.code in (401, 403, 404, 410) and attempt >= 1:
@@ -863,13 +943,12 @@ def download_file(url, output, headers, threads=8, retries=6, bw=None, log=print
         info = probe_file(url, headers, retries=min(retries, 4), cancel=cancel)
     except FetchError as e:
         raise PlaylistError(f"could not read the video file: {e}")
-    ctype = info["ctype"]
-    if "mpegurl" in ctype:
-        raise PlaylistError("this link is an HLS playlist, not a video file")
-    if ctype.startswith(("text/", "application/json", "application/xml", "image/")):
-        raise PlaylistError(f"the link isn't a video file ({ctype})")
+    problem = file_problem(info)
+    if problem:
+        raise PlaylistError(problem)
     path_ext = os.path.splitext(url.split("?")[0])[1].lower()
-    ext = CTYPE_EXT.get(ctype) or (path_ext if path_ext in VIDEO_EXTS else ".mp4")
+    ext = (info["kind"] if info["kind"] in VIDEO_EXTS + (".ts",) else None) or CTYPE_EXT.get(info["ctype"]) \
+        or (path_ext if path_ext in VIDEO_EXTS else ".mp4")
     base, old_ext = os.path.splitext(output)
     if old_ext.lower() in VIDEO_EXTS + (".ts", ""):
         output = base + ext
@@ -960,6 +1039,8 @@ def main():
     p.add_argument("--referer")
     p.add_argument("--cookie")
     p.add_argument("--user-agent")
+    p.add_argument("--header", action="append", default=[], metavar='"NAME: VALUE"',
+                   help="extra request header, repeatable (stream_grab passes on what the browser sent)")
     p.add_argument("--quality", default="best", help="best, worst, or a height like 720")
     p.add_argument("--threads", type=int, default=8, help="connections at the same time")
     p.add_argument("--limit", type=float, default=0, help="speed limit in Mbps (0 = none)")
@@ -1007,7 +1088,7 @@ def main():
                     event(ev="prog", done=state["done"], total=state["total"])
 
     threading.Thread(target=reporter, daemon=True).start()
-    headers = make_headers(args.referer, args.cookie, args.user_agent)
+    headers = make_headers(args.referer, args.cookie, args.user_agent, parse_header_args(args.header))
     if args.limit:
         emit(f"Speed limit: {args.limit:g} Mbps")
     try:
