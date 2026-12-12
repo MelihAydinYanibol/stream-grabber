@@ -210,3 +210,25 @@ def test_picky_file_server_with_wrong_content_type(site, tmp_path):
     rc, log = run("stream_grab.py", site.page("8", "file"), "-o", out, "--min-size", "1", *FAST)
     assert rc == 0, log
     assert open(out, "rb").read() == site.expected_file("8")
+
+
+def test_bulk_gets_a_fresh_link_when_the_site_plays_one_video_at_a_time(site, tmp_path):
+    # opening the next page cancels the link being downloaded (like a real site): the download
+    # gets a fresh link and goes on from its saved pieces, and later pages wait their turn
+    site.one_file_link = True
+    site.file_size = 8_000_000
+    site.range_cap = 500_000        # many small requests, like the real site's 2 MB answers
+    steps = tmp_path / "none.json"
+    steps.write_text(json.dumps({"recorded_on": site.page("1", "file"), "steps": []}))
+    links = tmp_path / "links.txt"
+    links.write_text("".join(site.page(v, "file") + "\n" for v in ("11", "12", "13")))
+    out = tmp_path / "out"
+    rc, log = run("bulk_grab.py", "run", str(links), str(steps), "-o", str(out), "--min-size", "1",
+                  "--threads", "2", "--limit", "8", "--pause", "1-2", *FAST,  # polite mode, as used there
+                  timeout=400)
+    assert rc == 0, log
+    for n, vid in ((1, "11"), (2, "12"), (3, "13")):
+        f = out / f"00{n} - Fake Show - Episode {vid}.mp4"
+        assert f.read_bytes() == site.expected_file(vid), log
+    assert "getting a fresh one from the page" in log, log
+    assert "RETRY" not in log, log

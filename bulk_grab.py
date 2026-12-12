@@ -50,6 +50,7 @@ reason; that file can be used as the links file for another run.
 steps.json is plain text; you can edit delays or delete wrong clicks in it.
 """
 import argparse
+import collections
 import json
 import os
 import queue
@@ -492,6 +493,10 @@ class Link:
         self.subs = []
         self.done = 0
         self.total = 0
+        self.start_done = None            # pieces already saved when this download started
+        self.refreshes = 0                # fresh links fetched after one expired mid-download
+        self.stale_refreshes = 0          # ... in a row without any progress
+        self.host = None                  # site of the found video (set when it's found)
 
     @property
     def url(self):
@@ -567,6 +572,12 @@ def run(a):
     # don't sit in the queue long enough to expire.
     inflight = threading.Semaphore(videos_at_once + pages_at_once)
     active = {}                       # n -> Link currently downloading
+    # Sites whose video links stopped working during a download (they expire fast, or opening the
+    # next video cancels the previous link): their pages are opened only when that site has no
+    # download running or waiting, so a link is used right after it is made.
+    expiring = set()
+    busy = collections.Counter()      # host -> links found and not yet done downloading
+    refreshing = {}                   # link number -> host, waiting for a fresh link (they go first)
     counts = {"ok": 0, "skipped": 0, "failed": 0}
     finished = [0]
     report, fatal = [], []
@@ -626,6 +637,8 @@ def run(a):
         round (fresh page visits) after a pause, or give up.
         retryable=False: this source is dead (page gone, DRM) - drop it."""
         link.reasons[link.url] = reason
+        with lock:
+            refreshing.pop(link.n, None)
         if stop.is_set():
             return finish(link, "failed", reason)
         if not retryable:
@@ -654,6 +667,47 @@ def run(a):
         t.daemon = True
         t.start()
 
+    def wait_for_site(link, host):
+        """For a site whose links expire: wait until none of its videos is downloading or
+        waiting, and let links that need a fresh link go first. False: put back / stopped."""
+        said = False
+        while not stop.is_set():
+            with lock:
+                first = [n for n, h in refreshing.items() if h == host]
+                if not busy[host] and (not first or link.n in first):
+                    return True
+                other_first = first and link.n not in first and not busy[host]
+            if other_first:                    # a half-done video needs a fresh link first
+                time.sleep(0.5)
+                capture_q.put(link)
+                return False
+            if not said:
+                status(link, "waiting", "for the current download (this site's links expire)")
+                said = True
+            time.sleep(0.5)
+        failed_try(link, "stopped")
+        return False
+
+    def expired(e):
+        return isinstance(e, hd.DLError) and any(s in str(e) for s in ("401", "403", "expired"))
+
+    def refresh(link, reason):
+        """The video link stopped working mid-download: open the page again for a fresh one and
+        go on from the saved pieces. Not a failed try while the download keeps making progress."""
+        progressed = link.start_done is not None and link.done > link.start_done
+        link.stale_refreshes = 0 if progressed else link.stale_refreshes + 1
+        if link.stale_refreshes > 2 or link.refreshes >= 60:
+            return False
+        link.refreshes += 1
+        with lock:
+            expiring.add(link.host)
+            refreshing[link.n] = link.host
+        have = f"{link.done}/{link.total} pieces saved, " if link.total else ""
+        say(link, f"the video link expired ({reason.split(' (')[0]}); {have}getting a fresh one from the page")
+        status(link, "retrying", "link expired - getting a fresh one")
+        capture_q.put(link)
+        return True
+
     def all_done():
         with lock:
             return finished[0] >= N
@@ -672,6 +726,8 @@ def run(a):
                     handed_over = False
                     try:
                         host = pacer.host(link.url)
+                        if host in expiring and not wait_for_site(link, host):
+                            continue
                         wait = pacer.wait_needed(host)
                         if wait >= 1:
                             status(link, "waiting", f"pause {wait:.0f}s before opening (polite mode)")
@@ -735,6 +791,10 @@ def run(a):
                             (" video file" if c["kind"] == "file" else " video")
                         say(link, f"found {what}, waiting for a download slot")
                         status(link, "waiting", f"{what} found")
+                        with lock:
+                            busy[host] += 1
+                            refreshing.pop(link.n, None)
+                        link.host = host
                         download_q.put(link)
                         handed_over = True
                     finally:
@@ -762,9 +822,11 @@ def run(a):
                 say(link, f"downloading -> {os.path.basename(out)}")
                 with lock:
                     active[link.n] = link
-                link.done, link.total = 0, 0
+                link.done, link.total, link.start_done = 0, 0, None
 
                 def prog(d, t, link=link):
+                    if link.start_done is None:
+                        link.start_done = d
                     link.done, link.total = d, t
                 try:
                     saved = hd.download_any(c["url"], out, headers, c["kind"], quality=a.quality,
@@ -781,12 +843,14 @@ def run(a):
                     finish(link, "failed", str(e))
                     stop.set()
                 except hd.DLError as e:          # expired link / missing pieces -> fresh page
-                    failed_try(link, str(e))
+                    if not (expired(e) and refresh(link, str(e))):
+                        failed_try(link, str(e))
                 except Exception as e:
                     failed_try(link, f"{e.__class__.__name__}: {e}")
             finally:
                 with lock:
                     active.pop(link.n, None)
+                    busy[link.host] -= 1
                 inflight.release()
 
     # queue everything, skipping what's already downloaded

@@ -85,6 +85,7 @@ class FakeSite:
         self.real_files = {}       # video id -> bytes of a real video file to serve instead
         self.range_cap = None      # bytes: answer at most this much per range request (like a 2 MB cap)
         self.ranges_open_ended = False  # answer every range with the rest of the file (ignore its end)
+        self.one_file_link = False  # like a site that plays one video at a time: a new link cancels the others
         self.file_needs_browser_headers = False  # refuse files unless Sec-Fetch-Dest: video (as <video> sends)
         self.counts = collections.Counter()
         self._tokens = {}          # token -> [video id, pieces served]
@@ -148,6 +149,8 @@ class FakeSite:
         """Like a site's own player: an HTML5 <video>, an ad file first, then the episode."""
         tok = uuid.uuid4().hex[:12]
         with self._lock:
+            if self.one_file_link:
+                self._tokens.clear()
             self._tokens[tok] = [vid, 0]
         return ("<html><body style='margin:0;background:#000'><div class=cvd-player>"
                 "<video id=v muted playsinline autoplay src='/files/ad.mp4'></video>"

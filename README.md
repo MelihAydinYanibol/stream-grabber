@@ -240,6 +240,7 @@ The app (`app.py`) is a small Python standard-library web server. It runs the sc
 | YouTube / DASH-only players | Not supported (they serve audio and video separately as `.mpd`) |
 | A replayed click is "NOT FOUND" | Raise *Wait for each button*, or record again on a more typical page |
 | "streams seen but none could be read: …" | The text after the colon is the server's answer. The same headers the browser sent (cookies, referer, `sec-fetch-*`) are reused and the file's type is judged by its first bytes, so a 403 here usually means the link only works once or only inside the browser; try *Use my installed Google Chrome* |
+| A download stops with HTTP 403 when the next page opens | Some sites play one video at a time, so a new link cancels the old one. Bulk mode notices this, gets a fresh link from the page, goes on from the saved pieces, and from then on opens that site's next page only after the current download is done |
 | "link expired" / HTTP 403 | Grab again for a fresh link; already-downloaded pieces are kept |
 | Files are `.ts`, not `.mp4` | Install ffmpeg and put it on your PATH |
 | Port 8777 is busy | Set `STREAM_GRABBER_PORT=8778` before starting |
